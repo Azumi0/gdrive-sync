@@ -1,0 +1,353 @@
+import { Button, ListView, ProgressIndicator } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppState, AccountRow, TransferRow, Health, TransferKind } from "state.slint";
+import { AddDialog, RemoveDialog, MessageDialog } from "dialogs.slint";
+
+export { AppState, AccountRow, TransferRow, Health, TransferKind }
+
+component Card inherits Rectangle {
+    background: Theme.surface;
+    border-radius: Theme.radius-m;
+    border-width: 1px;
+    border-color: Theme.border;
+}
+
+component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> tip;
+    in property <color> hover-color: Theme.accent;
+    in property <bool> enabled: true;
+    callback clicked;
+    width: 28px;
+    height: 28px;
+    border-radius: Theme.radius-s;
+    background: touch.has-hover && root.enabled ? Theme.surface-hover : transparent;
+    animate background { duration: 150ms; }
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-action-default => { root.clicked(); }
+    Image {
+        source: root.icon;
+        width: 15px;
+        height: 15px;
+        colorize: !root.enabled ? Theme.text-faint.transparentize(0.5) : touch.has-hover ? root.hover-color : Theme.text-muted;
+    }
+    touch := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if (root.enabled) { root.clicked(); } }
+    }
+}
+
+component Pill inherits Rectangle {
+    in property <string> label;
+    in property <color> tone;
+    height: 24px;
+    width: row.preferred-width;
+    border-radius: self.height / 2;
+    background: tone.transparentize(0.86);
+    row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: start;
+        Rectangle {
+            width: 6px;
+            height: 6px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 3px;
+            background: root.tone;
+        }
+        Text {
+            text: root.label;
+            color: root.tone;
+            font-size: Theme.font-small;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component Stat inherits Card {
+    in property <string> label;
+    in property <string> value;
+    in property <color> tone: Theme.text;
+    height: 76px;
+    VerticalLayout {
+        padding: Theme.space-l;
+        spacing: Theme.space-xs;
+        alignment: center;
+        Text { text: root.label; color: Theme.text-muted; font-size: Theme.font-small; }
+        Text { text: root.value; color: root.tone; font-size: Theme.font-title; font-weight: 700; }
+    }
+}
+
+component AccountItem inherits Rectangle {
+    in property <AccountRow> item;
+    callback reconnect();
+    callback launch();
+    callback open-folder();
+    callback remove();
+    property <color> tone: item.health == Health.running ? Theme.success
+        : item.health == Health.failed ? Theme.error
+        : item.health == Health.starting ? Theme.warning
+        : Theme.text-muted;
+    property <string> label: item.health == Health.running ? "działa"
+        : item.health == Health.failed ? "błąd"
+        : item.health == Health.starting ? "uruchamianie…"
+        : "zatrzymane";
+    height: rows.preferred-height;
+    background: hover.has-hover ? Theme.surface-raised : transparent;
+    hover := TouchArea { }
+    rows := VerticalLayout {
+        padding-top: Theme.space-m;
+        padding-bottom: Theme.space-m;
+        spacing: 2px;
+        HorizontalLayout {
+            padding-left: Theme.space-l;
+            padding-right: Theme.space-s;
+            spacing: Theme.space-m;
+            height: 36px;
+            VerticalLayout {
+                horizontal-stretch: 3;
+                preferred-width: 0px;
+                min-width: 0px;
+                alignment: center;
+                Text { text: root.item.name; color: Theme.text; font-weight: 600; overflow: elide; }
+                Text {
+                    text: root.item.email != "" ? root.item.email : root.item.path;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-small;
+                    overflow: elide;
+                }
+            }
+            Text {
+                horizontal-stretch: 2;
+                preferred-width: 0px;
+                min-width: 0px;
+                text: root.item.queued > 0 ? "\{root.item.queued} w kolejce" : "kolejka pusta";
+                color: root.item.queued > 0 ? Theme.accent : Theme.text-faint;
+                font-size: Theme.font-small;
+                vertical-alignment: center;
+            }
+            HorizontalLayout {
+                width: 128px;
+                alignment: start;
+                VerticalLayout {
+                    alignment: center;
+                    Pill { label: root.label; tone: root.tone; }
+                }
+            }
+            HorizontalLayout {
+                width: 128px;
+                spacing: 2px;
+                alignment: end;
+                IconButton {
+                    icon: @image-url("icons/play.svg");
+                    tip: "Uruchom usługę";
+                    enabled: root.item.health != Health.running && root.item.health != Health.starting;
+                    clicked => { root.launch(); }
+                }
+                IconButton {
+                    icon: @image-url("icons/folder.svg");
+                    tip: "Otwórz folder";
+                    enabled: root.item.health == Health.running;
+                    clicked => { root.open-folder(); }
+                }
+                IconButton {
+                    icon: @image-url("icons/refresh.svg");
+                    tip: "Zaloguj ponownie";
+                    clicked => { root.reconnect(); }
+                }
+                IconButton {
+                    icon: @image-url("icons/trash.svg");
+                    tip: "Usuń konto";
+                    hover-color: Theme.error;
+                    clicked => { root.remove(); }
+                }
+            }
+        }
+        if root.item.detail != "" : HorizontalLayout {
+            padding-left: Theme.space-l;
+            padding-right: Theme.space-l;
+            Text {
+                text: root.item.detail;
+                color: root.item.health == Health.failed ? Theme.error : Theme.text-muted;
+                font-size: Theme.font-small;
+                wrap: word-wrap;
+            }
+        }
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border.transparentize(0.5);
+    }
+}
+
+component TransferItem inherits Rectangle {
+    in property <TransferRow> item;
+    property <color> tone: item.kind == TransferKind.uploading ? Theme.accent
+        : item.kind == TransferKind.downloading ? Theme.success
+        : Theme.text-muted;
+    property <string> label: item.kind == TransferKind.uploading ? "wysyłanie"
+        : item.kind == TransferKind.downloading ? "pobieranie"
+        : "w kolejce";
+    height: 44px;
+    background: hover.has-hover ? Theme.surface-raised : transparent;
+    hover := TouchArea { }
+    HorizontalLayout {
+        padding-left: Theme.space-l;
+        padding-right: Theme.space-l;
+        spacing: Theme.space-m;
+        Image {
+            source: root.item.kind == TransferKind.downloading ? @image-url("icons/download.svg") : @image-url("icons/upload.svg");
+            colorize: root.tone;
+            width: 18px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+        }
+        VerticalLayout {
+            horizontal-stretch: 4;
+            preferred-width: 0px;
+            min-width: 0px;
+            alignment: center;
+            Text { text: root.item.name; color: Theme.text; overflow: elide; }
+            Text { text: root.item.account; color: Theme.text-faint; font-size: Theme.font-small; overflow: elide; }
+        }
+        Text {
+            width: 84px;
+            text: root.item.size;
+            color: Theme.text-muted;
+            font-size: Theme.font-small;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            width: 200px;
+            alignment: center;
+            spacing: 4px;
+            Text { text: root.label + (root.item.detail != "" ? " · " + root.item.detail : ""); color: root.tone; font-size: Theme.font-small; }
+            if root.item.progress >= 0 : ProgressIndicator { progress: root.item.progress; height: 4px; }
+        }
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border.transparentize(0.5);
+    }
+}
+
+component ColumnHeader inherits Rectangle {
+    height: 36px;
+    background: Theme.surface-raised;
+    border-top-left-radius: Theme.radius-m;
+    border-top-right-radius: Theme.radius-m;
+    @children
+}
+
+export component AppWindow inherits Window {
+    icon: @image-url("icons/app.svg");
+    title: "Google Drive Sync";
+    preferred-width: 980px;
+    preferred-height: 700px;
+    min-width: 760px;
+    min-height: 560px;
+    background: Theme.bg;
+    default-font-size: 14px;
+
+    Rectangle {
+        VerticalLayout {
+            padding: Theme.space-xl;
+            spacing: Theme.space-l;
+
+            HorizontalLayout {
+                spacing: Theme.space-l;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: Theme.space-xs;
+                    Text { text: "Google Drive Sync"; font-size: Theme.font-title; font-weight: 700; color: Theme.text; }
+                    Text {
+                        text: "Dyski montowane w ~/GoogleDrive. Usługi działają w tle niezależnie od tego okna.";
+                        color: Theme.text-muted;
+                    }
+                }
+                VerticalLayout {
+                    alignment: start;
+                    Button {
+                        text: "Dodaj konto";
+                        primary: true;
+                        clicked => { AppState.add-open(); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-l;
+                Stat { label: "Konta"; value: "\{AppState.accounts.length}"; }
+                Stat { label: "Pliki w kolejce"; value: AppState.summary-queued; tone: AppState.summary-queued == "0" ? Theme.text : Theme.accent; }
+            }
+
+            Card {
+                clip: true;
+                height: 36px + max(84px, min(AppState.accounts.length * 66px, 270px));
+                accounts-col := VerticalLayout {
+                    ColumnHeader {
+                        HorizontalLayout {
+                            padding-left: Theme.space-l;
+                            padding-right: Theme.space-s;
+                            spacing: Theme.space-m;
+                            Text { horizontal-stretch: 3; preferred-width: 0px; min-width: 0px; text: "Konto"; color: Theme.text-faint; font-size: Theme.font-small; font-weight: 600; vertical-alignment: center; }
+                            Text { horizontal-stretch: 2; preferred-width: 0px; min-width: 0px; text: "Wysyłanie"; color: Theme.text-faint; font-size: Theme.font-small; font-weight: 600; vertical-alignment: center; }
+                            Text { width: 128px; text: "Stan"; color: Theme.text-faint; font-size: Theme.font-small; font-weight: 600; vertical-alignment: center; }
+                            Rectangle { width: 128px; }
+                        }
+                    }
+                    if AppState.accounts.length == 0 : Rectangle {
+                        height: 80px;
+                        Text { text: "Brak kont — kliknij „Dodaj konto”"; color: Theme.text-faint; }
+                    }
+                    if AppState.accounts.length > 0 : ListView {
+                        vertical-stretch: 1;
+                        for acc in AppState.accounts : AccountItem {
+                            item: acc;
+                            reconnect => { AppState.reconnect(acc.name); }
+                            launch => { AppState.start(acc.name); }
+                            open-folder => { AppState.open-folder(acc.name); }
+                            remove => { AppState.remove-ask(acc.name); }
+                        }
+                    }
+                }
+            }
+
+            Text { text: "Przesyłane pliki"; font-size: Theme.font-heading; font-weight: 600; color: Theme.text; }
+
+            Card {
+                vertical-stretch: 1;
+                clip: true;
+                VerticalLayout {
+                    ColumnHeader {
+                        HorizontalLayout {
+                            padding-left: Theme.space-l + 18px + Theme.space-m;
+                            padding-right: Theme.space-l;
+                            spacing: Theme.space-m;
+                            Text { horizontal-stretch: 4; preferred-width: 0px; min-width: 0px; text: "Plik"; color: Theme.text-faint; font-size: Theme.font-small; font-weight: 600; vertical-alignment: center; }
+                            Text { width: 84px; text: "Rozmiar"; color: Theme.text-faint; font-size: Theme.font-small; font-weight: 600; vertical-alignment: center; }
+                            Text { width: 200px; text: "Stan"; color: Theme.text-faint; font-size: Theme.font-small; font-weight: 600; vertical-alignment: center; }
+                        }
+                    }
+                    if AppState.transfers.length == 0 : Rectangle {
+                        vertical-stretch: 1;
+                        Text { text: "Nic nie jest teraz przesyłane — wszystko zsynchronizowane"; color: Theme.text-faint; }
+                    }
+                    if AppState.transfers.length > 0 : ListView {
+                        vertical-stretch: 1;
+                        for t in AppState.transfers : TransferItem { item: t; }
+                    }
+                }
+            }
+        }
+    }
+
+    if AppState.add-visible : AddDialog { }
+    if AppState.remove-visible : RemoveDialog { }
+    if AppState.message-visible : MessageDialog { }
+}

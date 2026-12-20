@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Google Drive Sync
+Comment=Konta Google Drive montowane przez rclone
+Exec=gdrive-sync
+Icon=gdrive-sync
+Categories=Network;FileTransfer;
+Terminal=false

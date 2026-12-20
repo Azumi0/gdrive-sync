@@ -1,0 +1,179 @@
+import { Button, LineEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppState } from "state.slint";
+
+// Full-window dimmed backdrop that swallows clicks, with a centered card.
+component Modal inherits Rectangle {
+    in property <length> card-width: 480px;
+    background: Theme.scrim;
+    TouchArea { }
+    card := Rectangle {
+        width: min(root.card-width, root.width - 2 * Theme.space-xl);
+        height: content.preferred-height;
+        background: Theme.surface-raised;
+        border-radius: Theme.radius-m;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #00000080;
+        content := VerticalLayout {
+            padding: Theme.space-xl;
+            spacing: Theme.space-l;
+            @children
+        }
+    }
+}
+
+component Field inherits VerticalLayout {
+    in property <string> label;
+    in-out property <string> value;
+    in property <string> placeholder;
+    in property <bool> secret;
+    in property <bool> enabled: true;
+    spacing: Theme.space-xs;
+    Text { text: root.label; color: Theme.text-muted; font-size: Theme.font-small; }
+    LineEdit {
+        text <=> root.value;
+        placeholder-text: root.placeholder;
+        input-type: root.secret ? InputType.password : InputType.text;
+        enabled: root.enabled;
+    }
+}
+
+export component AddDialog inherits Modal {
+    card-width: 520px;
+    Text {
+        text: AppState.add-title;
+        font-size: Theme.font-heading;
+        font-weight: 600;
+        color: Theme.text;
+    }
+    if !AppState.add-busy : VerticalLayout {
+        spacing: Theme.space-m;
+        Text {
+            text: "Dysk Google podłączasz własnym klientem OAuth (typ „Aplikacja komputerowa”, zakres „drive”). Jak go utworzyć: sekcja „Klient OAuth” w README.";
+            wrap: word-wrap;
+            color: Theme.text-muted;
+            font-size: Theme.font-small;
+        }
+        Field {
+            label: "Nazwa konta (litery, cyfry, _ i -)";
+            placeholder: "np. prywatne";
+            value <=> AppState.add-name;
+            enabled: !AppState.add-name-locked;
+        }
+        if !AppState.add-name-locked : Field {
+            label: "Client ID";
+            placeholder: "123-abc.apps.googleusercontent.com";
+            value <=> AppState.add-client-id;
+        }
+        if !AppState.add-name-locked : Field {
+            label: "Client secret";
+            secret: true;
+            value <=> AppState.add-client-secret;
+        }
+        if AppState.add-error != "" : Text {
+            text: AppState.add-error;
+            wrap: word-wrap;
+            color: Theme.error;
+            font-size: Theme.font-small;
+        }
+    }
+    if AppState.add-busy : VerticalLayout {
+        spacing: Theme.space-m;
+        Text {
+            text: AppState.add-status;
+            wrap: word-wrap;
+            color: Theme.text;
+        }
+        if AppState.add-url != "" : VerticalLayout {
+            spacing: Theme.space-xs;
+            Text {
+                text: "Jeśli przeglądarka nie otworzyła się sama, otwórz ten adres:";
+                color: Theme.text-muted;
+                font-size: Theme.font-small;
+            }
+            Text {
+                text: AppState.add-url;
+                wrap: word-wrap;
+                color: Theme.accent;
+                font-size: Theme.font-small;
+            }
+            HorizontalLayout {
+                alignment: start;
+                Button {
+                    text: "Otwórz w przeglądarce";
+                    clicked => { AppState.open-url(AppState.add-url); }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: Theme.space-s;
+        alignment: end;
+        Button {
+            text: AppState.add-busy ? "Anuluj logowanie" : "Anuluj";
+            clicked => { AppState.add-cancel(); }
+        }
+        if !AppState.add-busy : Button {
+            text: "Zaloguj w przeglądarce";
+            primary: true;
+            clicked => { AppState.add-submit(); }
+        }
+    }
+}
+
+export component RemoveDialog inherits Modal {
+    Text {
+        text: "Usunąć konto „\{AppState.remove-name}”?";
+        font-size: Theme.font-heading;
+        font-weight: 600;
+        color: Theme.text;
+    }
+    if AppState.remove-queued > 0 : Text {
+        text: "Nie można teraz usunąć konta: \{AppState.remove-queued} plików czeka na wysłanie na Dysk. Zatrzymanie usługi nie kończy wysyłania, a po usunięciu konta te pliki nigdy nie trafiłyby na Dysk. Poczekaj, aż kolejka się opróżni.";
+        wrap: word-wrap;
+        color: Theme.warning;
+    }
+    if AppState.remove-queued == 0 : Text {
+        text: "Usługa zostanie zatrzymana, a konto usunięte z rclone (token logowania znika z rclone.conf). Pliki na Dysku Google i na nim wcześniej wysłane nie są kasowane. Dostęp aplikacji możesz dodatkowo odebrać na myaccount.google.com/permissions.";
+        wrap: word-wrap;
+        color: Theme.text-muted;
+    }
+    HorizontalLayout {
+        spacing: Theme.space-s;
+        alignment: end;
+        Button {
+            text: "Anuluj";
+            clicked => { AppState.remove-cancel(); }
+        }
+        Button {
+            text: "Usuń konto";
+            primary: true;
+            enabled: AppState.remove-queued == 0;
+            clicked => { AppState.remove-confirm(); }
+        }
+    }
+}
+
+export component MessageDialog inherits Modal {
+    Text {
+        text: AppState.message-title;
+        font-size: Theme.font-heading;
+        font-weight: 600;
+        color: Theme.text;
+    }
+    Text {
+        text: AppState.message-text;
+        wrap: word-wrap;
+        color: Theme.text-muted;
+    }
+    HorizontalLayout {
+        alignment: end;
+        Button {
+            text: "Zamknij";
+            primary: true;
+            clicked => { AppState.message-close(); }
+        }
+    }
+}

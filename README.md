@@ -1,0 +1,89 @@
+# Google Drive Sync
+
+Dyski Google zamontowane w `~/GoogleDrive/<konto>` jak „Dysk Google dla komputerów” w Windowsie: widzisz wszystkie pliki, a zawartość pobiera się dopiero przy otwarciu. Za mounty odpowiada [rclone](https://rclone.org/), a aplikacja okienkowa (Rust + Slint) pokazuje konta i stan wysyłania plików oraz dodaje i usuwa konta.
+
+## Jak to działa
+
+- Każde konto to osobna **usługa systemd użytkownika** `rclone-gdrive@<konto>.service` (szablon: [`rclone-gdrive@.service`](rclone-gdrive@.service)). Startuje po zalogowaniu i restartuje się po awarii.
+- **Usługi działają niezależnie od okna.** Aplikacja tylko czyta ich stan (`systemctl --user`) i kolejkę wysyłania przez socket sterowania rclone (`$XDG_RUNTIME_DIR/rclone-gdrive-<konto>.sock`, dostępny tylko dla Twojego użytkownika, bez portu TCP). Zamknięcie okna niczego nie zatrzymuje.
+- Mount używa `--vfs-cache-mode full`: pliki pobierają się przy otwarciu, a zapisy trafiają najpierw do pamięci podręcznej (`~/.cache/rclone`, domyślnie do 10 GB na konto) i po ok. 5 s są wysyłane na Dysk.
+- Usunięcie pliku w `~/GoogleDrive/...` od razu usuwa go z Dysku, do kosza Google (30 dni). Nie ma lokalnej kopii, która mogłaby się rozjechać, ale też nie ma osobnego kosza lokalnego.
+
+## Wymagania
+
+- Linux z systemd (sesja użytkownika), FUSE 3 (`fusermount3`) i [rclone](https://rclone.org/install/) w `/usr/bin/rclone` (zainstaluj z repozytorium dystrybucji; testowane z 1.69.3).
+- Do zbudowania aplikacji: Rust (`rustup`). Okno uruchomiono tylko w jednej sesji pulpitu (Wayland + XWayland); inne środowiska nie były sprawdzane.
+- Własny klient OAuth Google (poniżej).
+
+## Klient OAuth (jednorazowo)
+
+Wspólny klient rclone ma przestać działać w 2026, więc użyj własnego. Jeden wystarczy dla obu kont.
+
+1. W [Google Cloud Console](https://console.cloud.google.com/) utwórz projekt i włącz **Google Drive API**.
+2. **Ekran zgody OAuth**: typ „Zewnętrzny”. W „Użytkownicy testowi” dodaj **adresy obu kont Google**, które chcesz podłączyć.
+3. **Dane uwierzytelniające → Utwórz → Identyfikator klienta OAuth → Aplikacja komputerowa.** Skopiuj Client ID i Client secret.
+
+Dopóki aplikacja jest w trybie „Testowanie”, token wygasa po **7 dniach** i konto trzeba zalogować ponownie (przycisk odświeżania w aplikacji). Opublikowanie aplikacji to wyłącza, ale Google pokaże wtedy ostrzeżenie o niezweryfikowanej aplikacji. Szczegóły: [dokumentacja rclone](https://rclone.org/drive/#making-your-own-client-id).
+
+## Instalacja aplikacji
+
+```bash
+cargo build --release
+install -Dm755 target/release/gdrive-sync ~/.local/bin/gdrive-sync
+install -Dm644 ui/icons/app.svg ~/.local/share/icons/hicolor/scalable/apps/gdrive-sync.svg
+install -Dm644 gdrive-sync.desktop ~/.local/share/applications/gdrive-sync.desktop
+```
+
+Upewnij się, że `~/.local/bin` jest w `PATH`. Uruchom `gdrive-sync` albo wybierz „Google Drive Sync” z menu aplikacji.
+
+## Użycie
+
+1. **Dodaj konto**: podaj nazwę (litery, cyfry, `_`, `-`), Client ID i Client secret, kliknij „Zaloguj w przeglądarce” i zezwól na dostęp. Aplikacja zapisuje konto w `~/.config/rclone/rclone.conf`, instaluje szablon usługi i włącza usługę. Pliki pojawiają się w `~/GoogleDrive/<nazwa>`. Dla drugiego konta Client ID i secret są podpowiadane.
+2. **Okno główne**: liczba kont, stan każdego z nich (działa / uruchamianie / zatrzymane / błąd z ostatnią linią logu), liczba plików w kolejce i lista przesyłanych plików z postępem. Lista odświeża się co 2 s.
+3. **Przyciski przy koncie**: uruchom usługę, otwórz folder, zaloguj ponownie, usuń konto.
+4. **Usuń konto** zatrzymuje usługę i kasuje konto z rclone (razem z tokenem). Pliki na Dysku nie są ruszane. Dostęp aplikacji możesz dodatkowo odebrać na [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
+
+Kolejka wysyłania:
+
+- Zatrzymanie usługi **nie kończy** wysyłania. Pliki czekające w kolejce zostają w pamięci podręcznej i są wysyłane po następnym starcie **tego samego konta**. Dlatego aplikacja odmawia usunięcia konta, dopóki w kolejce są pliki.
+- Plik zapisany na ułamek sekundy przed zatrzymaniem usługi albo wylogowaniem (zanim trafi do kolejki) może zostać utracony. To samo dotyczy pliku zapisywanego w trakcie zamykania.
+
+## Bez okna (tylko terminal)
+
+```bash
+./install.sh nazwa1 nazwa2   # remote'y muszą już istnieć w `rclone config`
+systemctl --user status rclone-gdrive@nazwa1
+systemctl --user disable --now rclone-gdrive@nazwa1
+```
+
+## Ustawienia mountu
+
+W [`rclone-gdrive@.service`](rclone-gdrive@.service): `--vfs-cache-max-size 10G`, `--vfs-cache-max-age 24h`, `--dir-cache-time 5m`, `--poll-interval 1m` (zmiany z Dysku widać po ok. minucie), `--drive-use-trash=true` oraz `--drive-export-formats desktop` (Dokumenty/Arkusze Google jako skróty otwierane w przeglądarce). Po zmianie pliku zainstaluj go ponownie (aplikacja robi to przy dodaniu konta, a ręcznie: skopiuj do `~/.config/systemd/user/`, `systemctl --user daemon-reload`, `systemctl --user restart 'rclone-gdrive@*'`).
+
+Przed startem usługa odmontowuje martwy punkt montowania i usuwa stary socket po awarii. Bez tego restart po `kill -9` kończył się błędem.
+
+## Bezpieczeństwo
+
+- `rclone.conf` zawiera client secret i token (refresh token) jawnym tekstem, z prawami `600`. Każdy proces działający na Twoim koncie może go odczytać, więc ma pełny dostęp do Dysku (zakres `drive`).
+- Aplikacja zapisuje client secret bezpośrednio do pliku, a nie przez argumenty polecenia, żeby nie był widoczny w `ps`.
+- Socket sterowania rclone działa bez uwierzytelniania, ale tylko w `$XDG_RUNTIME_DIR` (`0700`). Nigdy nie zamieniaj go na adres TCP: kto go zobaczy, może zarządzać plikami na Dysku.
+- Aplikacja nie ma telemetrii ani aktualizacji i łączy się tylko z rclone/systemd na tym komputerze (rclone rozmawia z Google).
+
+## Testy
+
+```bash
+cargo test
+```
+
+12 testów jednostkowych: klient rc (odpowiedzi zwykłe i `chunked`, mapowanie kolejki na listę), parsowanie i zapis `rclone.conf`, walidacja nazw, stany usług systemd, wykrywanie pytań i adresu logowania rclone.
+
+Przed publikacją sprawdzono ręcznie na prawdziwym systemd i rclone, z lokalnym katalogiem zamiast Google: start i restart usługi po `kill -9`, wznowienie kolejki po restarcie, lista plików z postępem w oknie, dodanie konta z atrapą logowania, usunięcie konta i wycofanie anulowanego logowania.
+
+**Nie sprawdzono** z prawdziwym Dyskiem Google: logowania OAuth (adres, zgody, zapis tokenu), pobierania adresu e-mail konta, działania `--drive-export-formats desktop` i zachowania przy limitach API. Pierwsze podłączenie konta traktuj jako test.
+
+## Rozwiązywanie problemów
+
+- **Stan „błąd”, w logu `invalid_grant`**: token wygasł (tryb „Testowanie” = 7 dni). Kliknij „Zaloguj ponownie”.
+- **Stan „błąd”, `not found in /etc/mtab` lub `File exists`**: martwy punkt montowania. Usługa sama próbuje go odmontować przy starcie; ręcznie: `fusermount3 -uz ~/GoogleDrive/<konto>`.
+- **Logi usługi**: `journalctl --user -u rclone-gdrive@<konto> -f`.
+- **Pliki czekają w kolejce i nie znikają**: sprawdź stan i logi usługi; kolejka rusza dopiero, gdy konto działa.

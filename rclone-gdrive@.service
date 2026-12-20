@@ -5,11 +5,15 @@ Wants=network-online.target
 
 [Service]
 Type=notify
+# A crashed mount leaves a dead mountpoint and a stale rc socket; clear both so the restart can succeed.
+ExecStartPre=-/usr/bin/rm -f %t/rclone-gdrive-%i.sock
+ExecStartPre=-/usr/bin/fusermount3 -uz %h/GoogleDrive/%i
 ExecStartPre=/usr/bin/mkdir -p %h/GoogleDrive/%i
 ExecStart=/usr/bin/rclone mount %i: %h/GoogleDrive/%i \
   --vfs-cache-mode full --vfs-cache-max-size 10G --vfs-cache-max-age 24h \
   --dir-cache-time 5m --poll-interval 1m \
   --drive-use-trash=true --drive-export-formats desktop \
+  --rc --rc-addr unix://%t/rclone-gdrive-%i.sock --rc-no-auth \
   --log-level NOTICE
 ExecStop=/usr/bin/fusermount3 -u %h/GoogleDrive/%i
 Restart=on-failure

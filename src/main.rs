@@ -1,0 +1,254 @@
+use gdrive_sync::collect::{Account, Collector, Health as Sys, human_size};
+use gdrive_sync::rc::Kind;
+use gdrive_sync::{actions, conf, systemd};
+use slint::{ComponentHandle, VecModel};
+use std::cell::RefCell;
+use std::process::Command;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+slint::include_modules!();
+
+thread_local! {
+    // UI-thread only; the poller thread reaches them through upgrade_in_event_loop.
+    static MODELS: RefCell<Option<(Rc<VecModel<AccountRow>>, Rc<VecModel<TransferRow>>)>> = const { RefCell::new(None) };
+    // Pending uploads per account from the latest poll, to warn before a removal.
+    static QUEUES: RefCell<Vec<(String, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn pending(a: &Account) -> usize {
+    a.transfers.iter().filter(|t| t.kind != Kind::Downloading).count()
+}
+
+fn apply(ui: &AppWindow, accounts: Vec<Account>) {
+    let st = ui.global::<AppState>();
+    let rows: Vec<AccountRow> = accounts
+        .iter()
+        .map(|a| AccountRow {
+            name: a.name.as_str().into(),
+            email: a.email.as_str().into(),
+            path: format!("~/GoogleDrive/{}", a.name).into(),
+            health: match a.health {
+                Sys::Running => Health::Running,
+                Sys::Starting => Health::Starting,
+                Sys::Stopped => Health::Stopped,
+                Sys::Failed => Health::Failed,
+            },
+            detail: a.detail.as_str().into(),
+            queued: pending(a) as i32,
+        })
+        .collect();
+    let mut transfers: Vec<(u8, TransferRow)> = Vec::new();
+    for a in &accounts {
+        for t in &a.transfers {
+            let frac = if t.size > 0 { (t.bytes as f32 / t.size as f32).clamp(0.0, 1.0) } else { 0.0 };
+            let (order, kind, progress, detail) = match t.kind {
+                Kind::Uploading => (0, TransferKind::Uploading, frac, format!("{:.0}%", frac * 100.0)),
+                Kind::Queued => (1, TransferKind::Queued, -1.0, format!("za {} s", t.starts_in.unwrap_or(0))),
+                Kind::Downloading => (2, TransferKind::Downloading, frac, format!("{:.0}%", frac * 100.0)),
+            };
+            transfers.push((
+                order,
+                TransferRow { account: a.name.as_str().into(), name: t.name.as_str().into(), size: human_size(t.size).into(), kind, progress, detail: detail.into() },
+            ));
+        }
+    }
+    transfers.sort_by_key(|(o, _)| *o);
+    st.set_summary_queued(accounts.iter().map(pending).sum::<usize>().to_string().into());
+    QUEUES.with(|q| *q.borrow_mut() = accounts.iter().map(|a| (a.name.clone(), pending(a))).collect());
+    MODELS.with(|m| {
+        if let Some((am, tm)) = m.borrow().as_ref() {
+            am.set_vec(rows);
+            tm.set_vec(transfers.into_iter().map(|(_, r)| r).collect::<Vec<_>>());
+        }
+    });
+}
+
+fn xdg_open(arg: &str) {
+    let _ = Command::new("xdg-open").arg(arg).spawn();
+}
+
+fn show_message(ui: &slint::Weak<AppWindow>, title: &str, text: String) {
+    let title = title.to_string();
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        let st = ui.global::<AppState>();
+        st.set_message_title(title.into());
+        st.set_message_text(text.into());
+        st.set_message_visible(true);
+    });
+}
+
+fn main() -> Result<(), slint::PlatformError> {
+    let ui = AppWindow::new()?;
+    let accounts_model = Rc::new(VecModel::<AccountRow>::default());
+    let transfers_model = Rc::new(VecModel::<TransferRow>::default());
+    let st = ui.global::<AppState>();
+    st.set_accounts(accounts_model.clone().into());
+    st.set_transfers(transfers_model.clone().into());
+    st.set_summary_queued("0".into());
+    MODELS.with(|m| *m.borrow_mut() = Some((accounts_model, transfers_model)));
+
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // --- add / re-login -------------------------------------------------------------
+    {
+        let w = ui.as_weak();
+        st.on_add_open(move || {
+            let ui = w.upgrade().unwrap();
+            let st = ui.global::<AppState>();
+            let (id, secret) = conf::existing_client(&conf::read()).unwrap_or_default();
+            st.set_add_title("Dodaj konto Google".into());
+            st.set_add_name("".into());
+            st.set_add_name_locked(false);
+            st.set_add_client_id(id.into());
+            st.set_add_client_secret(secret.into());
+            st.set_add_error("".into());
+            st.set_add_busy(false);
+            st.set_add_visible(true);
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let cancel = cancel.clone();
+        st.on_add_submit(move || {
+            let ui = w.upgrade().unwrap();
+            let st = ui.global::<AppState>();
+            let name = st.get_add_name().to_string();
+            let locked = st.get_add_name_locked();
+            let (id, secret) = (st.get_add_client_id().to_string(), st.get_add_client_secret().to_string());
+            let text = conf::read();
+            let err = if !conf::valid_name(&name) {
+                Some("Nazwa: 1–32 znaków, zaczyna się od litery lub cyfry, dalej litery, cyfry, _ lub -.")
+            } else if !locked && conf::exists(&text, &name) {
+                Some("Konto o takiej nazwie już istnieje w rclone.")
+            } else if !locked && !(conf::valid_cred(&id) && conf::valid_cred(&secret)) {
+                Some("Client ID i Client secret są wymagane (bez spacji).")
+            } else {
+                None
+            };
+            if let Some(e) = err {
+                st.set_add_error(e.into());
+                return;
+            }
+            st.set_add_error("".into());
+            st.set_add_busy(true);
+            st.set_add_url("".into());
+            st.set_add_status("Otwieram przeglądarkę — zaloguj się na konto Google i zezwól na dostęp…".into());
+            cancel.store(false, Ordering::SeqCst);
+            let (w, cancel) = (w.clone(), cancel.clone());
+            std::thread::spawn(move || {
+                let result = {
+                    let w2 = w.clone();
+                    let on_url = move |url: String| {
+                        let _ = w2.upgrade_in_event_loop(move |ui| ui.global::<AppState>().set_add_url(url.into()));
+                    };
+                    actions::add_account(&name, (!locked).then_some((id, secret)), on_url, &cancel)
+                };
+                let was_cancelled = cancel.load(Ordering::SeqCst);
+                let _ = w.upgrade_in_event_loop(move |ui| {
+                    let st = ui.global::<AppState>();
+                    st.set_add_busy(false);
+                    match result {
+                        Ok(()) => st.set_add_visible(false),
+                        Err(_) if was_cancelled => st.set_add_visible(false),
+                        Err(e) => st.set_add_error(e.into()),
+                    }
+                });
+            });
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let cancel = cancel.clone();
+        st.on_add_cancel(move || {
+            let ui = w.upgrade().unwrap();
+            let st = ui.global::<AppState>();
+            if st.get_add_busy() {
+                cancel.store(true, Ordering::SeqCst);
+            } else {
+                st.set_add_visible(false);
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        st.on_reconnect(move |name| {
+            let ui = w.upgrade().unwrap();
+            let st = ui.global::<AppState>();
+            st.set_add_title(format!("Zaloguj ponownie: {name}").into());
+            st.set_add_name(name);
+            st.set_add_name_locked(true);
+            st.set_add_error("".into());
+            st.set_add_busy(false);
+            st.set_add_visible(true);
+        });
+    }
+
+    // --- start / open ---------------------------------------------------------------
+    {
+        let w = ui.as_weak();
+        st.on_start(move |name| {
+            let (w, name) = (w.clone(), name.to_string());
+            std::thread::spawn(move || {
+                if let Err(e) = systemd::start(&name) {
+                    show_message(&w, "Nie udało się uruchomić usługi", e);
+                }
+            });
+        });
+    }
+    st.on_open_folder(|name| xdg_open(&systemd::mount_dir(&name).to_string_lossy()));
+    st.on_open_url(|url| xdg_open(&url));
+
+    // --- remove ---------------------------------------------------------------------
+    {
+        let w = ui.as_weak();
+        st.on_remove_ask(move |name| {
+            let ui = w.upgrade().unwrap();
+            let st = ui.global::<AppState>();
+            let queued = QUEUES.with(|q| q.borrow().iter().find(|(n, _)| n.as_str() == name.as_str()).map(|(_, c)| *c).unwrap_or(0));
+            st.set_remove_name(name);
+            st.set_remove_queued(queued as i32);
+            st.set_remove_visible(true);
+        });
+    }
+    {
+        let w = ui.as_weak();
+        st.on_remove_cancel(move || w.upgrade().unwrap().global::<AppState>().set_remove_visible(false));
+    }
+    {
+        let w = ui.as_weak();
+        st.on_remove_confirm(move || {
+            let ui = w.upgrade().unwrap();
+            let st = ui.global::<AppState>();
+            let name = st.get_remove_name().to_string();
+            st.set_remove_visible(false);
+            let w = w.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = actions::remove_account(&name) {
+                    show_message(&w, "Nie udało się usunąć konta", e);
+                }
+            });
+        });
+    }
+    {
+        let w = ui.as_weak();
+        st.on_message_close(move || w.upgrade().unwrap().global::<AppState>().set_message_visible(false));
+    }
+
+    // --- poller: read-only, the mounts themselves are systemd services ---------------
+    let w = ui.as_weak();
+    std::thread::spawn(move || {
+        let mut collector = Collector::default();
+        loop {
+            let accounts = collector.collect();
+            if w.upgrade_in_event_loop(move |ui| apply(&ui, accounts)).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+
+    ui.run()
+}

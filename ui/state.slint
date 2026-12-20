@@ -1,0 +1,60 @@
+export enum Health { running, starting, stopped, failed }
+export enum TransferKind { uploading, queued, downloading }
+
+export struct AccountRow {
+    name: string,
+    email: string,
+    path: string,
+    health: Health,
+    detail: string,
+    queued: int,
+}
+
+export struct TransferRow {
+    account: string,
+    name: string,
+    size: string,
+    kind: TransferKind,
+    // 0..1 while a transfer is running, -1 when not applicable
+    progress: float,
+    detail: string,
+}
+
+export global AppState {
+    in property <[AccountRow]> accounts;
+    in property <[TransferRow]> transfers;
+    in property <string> summary-queued;
+
+    // add / reconnect dialog
+    in property <bool> add-visible;
+    in property <bool> add-busy;
+    in property <string> add-title;
+    in property <string> add-status;
+    in property <string> add-url;
+    in property <string> add-error;
+    in-out property <string> add-name;
+    in-out property <string> add-client-id;
+    in-out property <string> add-client-secret;
+    in property <bool> add-name-locked;
+
+    // remove dialog
+    in property <bool> remove-visible;
+    in property <string> remove-name;
+    in property <int> remove-queued;
+
+    in property <bool> message-visible;
+    in property <string> message-title;
+    in property <string> message-text;
+
+    callback add-open();
+    callback add-submit();
+    callback add-cancel();
+    callback reconnect(string);
+    callback start(string);
+    callback open-folder(string);
+    callback open-url(string);
+    callback remove-ask(string);
+    callback remove-confirm();
+    callback remove-cancel();
+    callback message-close();
+}
