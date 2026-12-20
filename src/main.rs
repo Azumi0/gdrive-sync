@@ -1,6 +1,6 @@
 use gdrive_sync::collect::{Account, Collector, Health as Sys, human_size};
 use gdrive_sync::rc::Kind;
-use gdrive_sync::{actions, conf, systemd};
+use gdrive_sync::{actions, conf, diag, systemd};
 use slint::{ComponentHandle, VecModel};
 use std::cell::RefCell;
 use std::process::Command;
@@ -196,6 +196,14 @@ fn main() -> Result<(), slint::PlatformError> {
                     show_message(&w, "Nie udało się uruchomić usługi", e);
                 }
             });
+        });
+    }
+    {
+        let w = ui.as_weak();
+        st.on_copy_diagnosis(move |name| {
+            let ui = w.upgrade().unwrap();
+            ui.global::<AppState>().set_clip_text(diag::prompt(&name).into());
+            ui.invoke_copy_clip();
         });
     }
     st.on_open_folder(|name| xdg_open(&systemd::mount_dir(&name).to_string_lossy()));

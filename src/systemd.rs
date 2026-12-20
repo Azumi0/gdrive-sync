@@ -96,8 +96,30 @@ pub fn disable_now(account: &str) -> Result<(), String> {
     systemctl(&["disable", "--now", &unit(account)]).map(|_| ())
 }
 
+/// systemd's own bookkeeping lines say nothing about why rclone failed.
+fn is_systemd_noise(line: &str) -> bool {
+    ["rclone-gdrive@", "Started ", "Starting ", "Stopped ", "Failed to start "].iter().any(|p| line.starts_with(p))
+}
+
+fn journal(account: &str, n: &str) -> Vec<String> {
+    run("journalctl", &["--user", "-u", &unit(account), "-n", n, "-o", "cat", "--no-pager"])
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// The last `n` log lines that come from rclone itself (falls back to the raw tail if there are none).
+pub fn log_tail(account: &str, n: usize) -> Vec<String> {
+    let all = journal(account, "60");
+    let own: Vec<String> = all.iter().filter(|l| !is_systemd_noise(l)).cloned().collect();
+    let src = if own.is_empty() { all } else { own };
+    src[src.len().saturating_sub(n)..].to_vec()
+}
+
 pub fn last_log_line(account: &str) -> String {
-    run("journalctl", &["--user", "-u", &unit(account), "-n", "1", "-o", "cat", "--no-pager"]).unwrap_or_default().trim().to_string()
+    log_tail(account, 1).pop().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -111,6 +133,13 @@ mod tests {
         assert_eq!(m["a"], UnitInfo { active: "active".into(), sub: "running".into() });
         assert_eq!(m["b"].active, "failed");
         assert_eq!(m.len(), 2);
+    }
+
+    #[test]
+    fn systemd_noise_is_not_taken_for_the_error() {
+        assert!(is_systemd_noise("rclone-gdrive@x.service: Failed with result 'exit-code'."));
+        assert!(is_systemd_noise("Started rclone-gdrive@x.service - rclone mount"));
+        assert!(!is_systemd_noise("Failed to create file system: invalid_grant"));
     }
 
     #[test]

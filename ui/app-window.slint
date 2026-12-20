@@ -14,10 +14,12 @@ component Card inherits Rectangle {
 
 component IconButton inherits Rectangle {
     in property <image> icon;
+    // Shown on hover, also while the button is disabled (the text then says why).
     in property <string> tip;
     in property <color> hover-color: Theme.accent;
     in property <bool> enabled: true;
     callback clicked;
+    property <bool> shown;
     width: 28px;
     height: 28px;
     border-radius: Theme.radius-s;
@@ -35,6 +37,42 @@ component IconButton inherits Rectangle {
     touch := TouchArea {
         mouse-cursor: root.enabled ? pointer : default;
         clicked => { if (root.enabled) { root.clicked(); } }
+        changed has-hover => {
+            if (!self.has-hover) {
+                root.shown = false;
+                tip-popup.close();
+            }
+        }
+    }
+    Timer {
+        interval: 350ms;
+        running: touch.has-hover && !root.shown;
+        triggered => {
+            root.shown = true;
+            tip-popup.show();
+        }
+    }
+    tip-popup := PopupWindow {
+        close-policy: PopupClosePolicy.no-auto-close;
+        x: root.width - self.width;
+        y: root.height + 4px;
+        width: tip-text.preferred-width + 2 * Theme.space-m;
+        height: 28px;
+        Rectangle {
+            background: Theme.surface-raised;
+            border-radius: Theme.radius-s;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #00000080;
+            tip-text := Text {
+                text: root.tip;
+                color: Theme.text;
+                font-size: Theme.font-small;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+            }
+        }
     }
 }
 
@@ -87,6 +125,8 @@ component AccountItem inherits Rectangle {
     callback launch();
     callback open-folder();
     callback remove();
+    callback copy-diag();
+    property <bool> copied;
     property <color> tone: item.health == Health.running ? Theme.success
         : item.health == Health.failed ? Theme.error
         : item.health == Health.starting ? Theme.warning
@@ -143,24 +183,24 @@ component AccountItem inherits Rectangle {
                 alignment: end;
                 IconButton {
                     icon: @image-url("icons/play.svg");
-                    tip: "Uruchom usługę";
+                    tip: root.item.health == Health.running ? "Usługa już działa" : root.item.health == Health.starting ? "Usługa się uruchamia" : "Uruchom usługę";
                     enabled: root.item.health != Health.running && root.item.health != Health.starting;
                     clicked => { root.launch(); }
                 }
                 IconButton {
                     icon: @image-url("icons/folder.svg");
-                    tip: "Otwórz folder";
+                    tip: root.item.health == Health.running ? "Otwórz folder w menedżerze plików" : "Folder jest dostępny, gdy usługa działa";
                     enabled: root.item.health == Health.running;
                     clicked => { root.open-folder(); }
                 }
                 IconButton {
                     icon: @image-url("icons/refresh.svg");
-                    tip: "Zaloguj ponownie";
+                    tip: "Zaloguj ponownie przez przeglądarkę (np. po wygaśnięciu tokenu)";
                     clicked => { root.reconnect(); }
                 }
                 IconButton {
                     icon: @image-url("icons/trash.svg");
-                    tip: "Usuń konto";
+                    tip: "Usuń konto z rclone i zatrzymaj usługę (pliki na Dysku zostają)";
                     hover-color: Theme.error;
                     clicked => { root.remove(); }
                 }
@@ -169,13 +209,27 @@ component AccountItem inherits Rectangle {
         if root.item.detail != "" : HorizontalLayout {
             padding-left: Theme.space-l;
             padding-right: Theme.space-l;
+            spacing: Theme.space-m;
             Text {
+                horizontal-stretch: 1;
                 text: root.item.detail;
                 color: root.item.health == Health.failed ? Theme.error : Theme.text-muted;
                 font-size: Theme.font-small;
                 wrap: word-wrap;
             }
+            if root.item.health == Health.failed : Button {
+                text: root.copied ? "Skopiowano ✓" : "Kopiuj prompt diagnostyczny";
+                clicked => {
+                    root.copy-diag();
+                    root.copied = true;
+                }
+            }
         }
+    }
+    Timer {
+        interval: 2500ms;
+        running: root.copied;
+        triggered => { root.copied = false; }
     }
     Rectangle {
         y: parent.height - 1px;
@@ -313,6 +367,7 @@ export component AppWindow inherits Window {
                             launch => { AppState.start(acc.name); }
                             open-folder => { AppState.open-folder(acc.name); }
                             remove => { AppState.remove-ask(acc.name); }
+            copy-diag => { AppState.copy-diagnosis(acc.name); }
                         }
                     }
                 }
@@ -345,6 +400,13 @@ export component AppWindow inherits Window {
                 }
             }
         }
+    }
+
+    // Slint has no clipboard API; select-all + copy on an off-screen input puts the text there.
+    clip := TextInput { x: -200px; y: -200px; width: 10px; height: 10px; text: AppState.clip-text; }
+    public function copy-clip() {
+        clip.select-all();
+        clip.copy();
     }
 
     if AppState.add-visible : AddDialog { }

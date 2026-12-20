@@ -46,6 +46,8 @@ export global AppState {
     in property <string> message-title;
     in property <string> message-text;
 
+    in property <string> clip-text;
+    callback copy-diagnosis(string);
     callback add-open();
     callback add-submit();
     callback add-cancel();
