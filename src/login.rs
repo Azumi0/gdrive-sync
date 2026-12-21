@@ -1,7 +1,7 @@
 //! Browser login through `rclone config reconnect`, driven non-interactively.
 //! rclone asks a few questions; all of them are answered with Enter (= the default).
 
-use crate::conf;
+use crate::{conf, systemd};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,13 +46,14 @@ pub fn authorize(name: &str, on_url: impl Fn(String) + Send + 'static, cancel: &
     if !conf::valid_name(name) {
         return Err("nieprawidłowa nazwa konta".into());
     }
-    let mut child = Command::new("rclone")
+    let rclone = systemd::rclone_bin();
+    let mut child = Command::new(&rclone)
         .args(["config", "reconnect", &format!("{name}:")])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("nie można uruchomić rclone: {e}"))?;
+        .map_err(|e| format!("nie można uruchomić {}: {e}", rclone.display()))?;
     let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();

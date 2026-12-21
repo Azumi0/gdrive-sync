@@ -98,8 +98,8 @@ impl Collector {
                         }
                         Err(_) => (Vec::new(), false, None),
                     }
-                } else if h == Health::Stopping {
-                    // rclone is shutting down and flushing vfsMeta; don't read cache mid-flush.
+                } else if matches!(h, Health::Starting | Health::Stopping) {
+                    // rclone is starting up or shutting down and may be touching vfsMeta; don't read or cache it mid-transition.
                     self.cache_pending.remove(&(name.clone(), true));
                     self.cache_pending.remove(&(name.clone(), false));
                     (Vec::new(), false, None)
@@ -125,7 +125,8 @@ impl Collector {
         // Nothing writes to a stopped account's cache, and every action clears this (invalidate_transient),
         // so a long TTL only spares re-parsing every vfsMeta file.
         if let Some((q, at)) = self.cache_pending.get(&key) {
-            if at.elapsed() < Duration::from_secs(60) {
+            let ttl = if q.is_some() { Duration::from_secs(60) } else { Duration::from_secs(10) };
+            if at.elapsed() < ttl {
                 return *q;
             }
         }

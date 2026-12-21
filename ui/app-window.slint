@@ -367,7 +367,11 @@ export component AppWindow inherits Window {
 
             HorizontalLayout {
                 spacing: Theme.space-l;
-                Stat { label: "Konta"; value: "\{AppState.accounts.length}"; }
+                Stat {
+                    label: "Konta";
+                    value: AppState.conf-error != "" ? "?" : "\{AppState.accounts.length}";
+                    tone: AppState.conf-error != "" ? Theme.warning : Theme.text;
+                }
                 Stat {
                     label: "Pliki w kolejce";
                     value: AppState.summary-queued;
@@ -442,15 +446,23 @@ export component AppWindow inherits Window {
                     }
                     if AppState.transfers.length == 0 : Rectangle {
                         vertical-stretch: 1;
-                        Text {
-                            text: AppState.conf-error != "" ? "Nie można odczytać konfiguracji rclone"
-                                : AppState.accounts.length == 0 ? "Brak skonfigurowanych kont"
-                                : AppState.summary-queued == "0" ? "Nic nie jest teraz przesyłane — wszystko zsynchronizowane"
-                                : AppState.summary-queued == "?" ? "Brak aktywnych transferów — dla części kont nie udało się sprawdzić kolejki"
-                                : "Brak aktywnych transferów — w pamięci podręcznej czekają niewysłane pliki";
-                            color: AppState.conf-error != "" || AppState.accounts.length == 0 || AppState.summary-queued == "0"
-                                ? Theme.text-faint
-                                : Theme.warning;
+                        HorizontalLayout {
+                            padding-left: Theme.space-l;
+                            padding-right: Theme.space-l;
+                            alignment: center;
+                            Text {
+                                text: AppState.conf-error != "" ? "Nie można odczytać konfiguracji rclone"
+                                    : AppState.accounts.length == 0 ? "Brak skonfigurowanych kont"
+                                    : AppState.summary-queued == "0" ? "Nic nie jest teraz przesyłane — wszystko zsynchronizowane"
+                                    : AppState.summary-queued == "?" ? "Brak aktywnych transferów — dla części kont nie udało się sprawdzić kolejki"
+                                    : "Brak aktywnych transferów — w pamięci podręcznej czekają niewysłane pliki";
+                                color: AppState.conf-error != "" || AppState.accounts.length == 0 || AppState.summary-queued == "0"
+                                    ? Theme.text-faint
+                                    : Theme.warning;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                                horizontal-alignment: center;
+                            }
                         }
                     }
                     if AppState.transfers.length > 0 : ListView {

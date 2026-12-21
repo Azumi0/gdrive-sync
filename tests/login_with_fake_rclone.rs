@@ -1,5 +1,5 @@
-//! `login::authorize` against a fake `rclone` on PATH (no Google, no browser, no systemd).
-//! One test function: it changes PATH and RCLONE_CONFIG for the whole process.
+//! `login::authorize` against a fake `rclone` (no Google, no browser, no systemd).
+//! One test function: it changes GDRIVE_SYNC_RCLONE and RCLONE_CONFIG for the whole process.
 
 use gdrive_sync::{conf, login};
 use std::os::unix::fs::PermissionsExt;
@@ -35,7 +35,7 @@ fn authorize_reports_token_failure_and_cancel() {
     std::fs::write(&conf_file, "[acc]\ntype = drive\n").unwrap();
     // SAFETY: this is the only test in this binary, so nothing else reads the environment concurrently.
     unsafe {
-        std::env::set_var("PATH", format!("{}:{}", d.path().display(), std::env::var("PATH").unwrap()));
+        std::env::set_var("GDRIVE_SYNC_RCLONE", &bin);
         std::env::set_var("RCLONE_CONFIG", &conf_file);
     }
     let run = |mode: &str, cancel: &AtomicBool| {

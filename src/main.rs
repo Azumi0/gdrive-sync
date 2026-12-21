@@ -78,6 +78,7 @@ fn sync<T: Clone + PartialEq + 'static>(m: &VecModel<T>, new: Vec<T>) {
 
 fn apply(ui: &AppWindow, snap: Snapshot) {
     let st = ui.global::<AppState>();
+    let has_conf_error = !snap.conf_error.is_empty();
     st.set_conf_error(snap.conf_error.into());
     let rows: Vec<AccountRow> = snap
         .accounts
@@ -114,10 +115,14 @@ fn apply(ui: &AppWindow, snap: Snapshot) {
     transfers.sort_by_key(|(o, _)| *o);
     let known_sum: usize = snap.accounts.iter().filter_map(|a| a.queued).sum();
     let any_unknown = snap.accounts.iter().any(|a| a.queued.is_none());
-    let summary = match (known_sum, any_unknown) {
-        (0, true) => "?".to_string(),
-        (n, true) => format!("{n}+"),
-        (n, false) => n.to_string(),
+    let summary = if has_conf_error {
+        "?".to_string()
+    } else {
+        match (known_sum, any_unknown) {
+            (0, true) => "?".to_string(),
+            (n, true) => format!("{n}+"),
+            (n, false) => n.to_string(),
+        }
     };
     st.set_summary_queued(summary.into());
     MODELS.with(|m| {
@@ -171,6 +176,9 @@ fn main() -> Result<(), slint::PlatformError> {
         st.on_info_open(move || {
             let ui = w.upgrade().unwrap();
             let st = ui.global::<AppState>();
+            if st.get_add_busy() {
+                return;
+            }
             close_modals(&st);
             st.set_unit_version(
                 match systemd::installed_status() {
@@ -200,6 +208,9 @@ fn main() -> Result<(), slint::PlatformError> {
         st.on_add_open(move || {
             let ui = w.upgrade().unwrap();
             let st = ui.global::<AppState>();
+            if st.get_add_busy() {
+                return;
+            }
             close_modals(&st);
             let (id, secret) = conf::existing_client(&conf::read()).unwrap_or_default();
             st.set_add_title("Dodaj konto Google".into());
@@ -318,6 +329,9 @@ fn main() -> Result<(), slint::PlatformError> {
         st.on_reconnect(move |name| {
             let ui = w.upgrade().unwrap();
             let st = ui.global::<AppState>();
+            if st.get_add_busy() {
+                return;
+            }
             close_modals(&st);
             st.set_add_title(format!("Zaloguj ponownie: {name}").into());
             st.set_add_name(name);

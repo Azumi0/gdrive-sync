@@ -21,6 +21,21 @@ pub fn mount_dir(account: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("GoogleDrive").join(account)
 }
 
+/// Binary paths required by `rclone-gdrive@.service` (overridable via env vars in tests).
+pub fn rclone_bin() -> PathBuf {
+    std::env::var_os("GDRIVE_SYNC_RCLONE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/rclone"))
+}
+
+pub fn fusermount3_bin() -> PathBuf {
+    std::env::var_os("GDRIVE_SYNC_FUSERMOUNT3")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/fusermount3"))
+}
+
 fn run(prog: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(prog).args(args).output().map_err(|e| format!("{prog}: {e}"))?;
     if out.status.success() {

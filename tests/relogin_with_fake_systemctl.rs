@@ -2,8 +2,8 @@
 //! makes, and whether a re-login reports that the mount kept running on the previous login.
 //! One test function: it changes PATH, HOME, XDG_CONFIG_HOME and RCLONE_CONFIG for the whole process.
 
-use gdrive_sync::actions::{self, AddOutcome};
-use gdrive_sync::conf;
+use gdrive_sync::actions::{self, AddOutcome, Pending};
+use gdrive_sync::{conf, systemd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -25,9 +25,9 @@ case "$FAKE_MODE" in
 esac
 "#;
 
-// Logs every call; `show` reports the unit in $FAKE_ACTIVE, `show-environment` reports this process's HOME,
-// XDG_CONFIG_HOME and RCLONE_CONFIG (or $FAKE_SERVICE_RCLONE_CONFIG when set), `show -p UnitPath` reports the
-// XDG unit directory (or $FAKE_UNIT_PATH when set), and `disable`/`enable` fail when $FAKE_FAIL_CMD matches $2.
+// Logs every call; `show` reports the unit in $FAKE_ACTIVE / $FAKE_SUB, `show-environment` reports this process's HOME,
+// XDG_CONFIG_HOME and RCLONE_CONFIG (or $FAKE_SERVICE_RCLONE_CONFIG / $FAKE_SERVICE_XDG_CONFIG_HOME when set),
+// `show -p UnitPath` reports the XDG unit directory (or $FAKE_UNIT_PATH when set), and fails when $FAKE_FAIL_CMD matches $2.
 const FAKE_SYSTEMCTL: &str = r#"#!/bin/bash
 echo "$*" >> "$FAKE_LOG"
 if [ "$2" = "$FAKE_FAIL_CMD" ]; then
@@ -37,9 +37,9 @@ fi
 if [ "$2" = show ] && [ "$4" = UnitPath ]; then
   echo "${FAKE_UNIT_PATH-$XDG_CONFIG_HOME/systemd/user} /etc/systemd/user"
 elif [ "$2" = show ]; then
-  printf 'Id=rclone-gdrive@acc.service\nActiveState=%s\nSubState=x\nNRestarts=0\n' "$FAKE_ACTIVE"
+  printf 'Id=rclone-gdrive@acc.service\nActiveState=%s\nSubState=%s\nNRestarts=0\n' "$FAKE_ACTIVE" "${FAKE_SUB:-x}"
 elif [ "$2" = show-environment ]; then
-  printf 'HOME=%s\nXDG_CONFIG_HOME=%s\nRCLONE_CONFIG=%s\n' "$HOME" "$XDG_CONFIG_HOME" "${FAKE_SERVICE_RCLONE_CONFIG-$RCLONE_CONFIG}"
+  printf 'HOME=%s\nXDG_CONFIG_HOME=%s\nRCLONE_CONFIG=%s\n' "$HOME" "${FAKE_SERVICE_XDG_CONFIG_HOME-$XDG_CONFIG_HOME}" "${FAKE_SERVICE_RCLONE_CONFIG-$RCLONE_CONFIG}"
 fi
 "#;
 
@@ -53,13 +53,18 @@ fn install(dir: &Path, name: &str, script: &str) {
 fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     let d = tempfile::tempdir().unwrap();
     install(d.path(), "rclone", FAKE_RCLONE);
+    install(d.path(), "fusermount3", "#!/bin/bash\nexit 0\n");
     install(d.path(), "systemctl", FAKE_SYSTEMCTL);
+    let fake_rclone = d.path().join("rclone");
+    let fake_fusermount3 = d.path().join("fusermount3");
     let conf_file = d.path().join("rclone.conf");
     let log = d.path().join("systemctl.log");
     let orig_path = std::env::var("PATH").unwrap();
     // SAFETY: this is the only test in this binary, so nothing else reads the environment concurrently.
     unsafe {
         std::env::set_var("PATH", format!("{}:{orig_path}", d.path().display()));
+        std::env::set_var("GDRIVE_SYNC_RCLONE", &fake_rclone);
+        std::env::set_var("GDRIVE_SYNC_FUSERMOUNT3", &fake_fusermount3);
         std::env::set_var("HOME", d.path());
         std::env::set_var("XDG_CONFIG_HOME", d.path().join("config"));
         // remove_account cleans the cache and the rc socket: keep it inside the temp dir.
@@ -69,6 +74,7 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
         std::env::set_var("RCLONE_CONFIG", &conf_file);
         std::env::set_var("FAKE_LOG", &log);
         std::env::set_var("FAKE_FAIL_CMD", "");
+        std::env::set_var("FAKE_SUB", "x");
     }
     let run = |active: &str, login: &str, creds: Option<(String, String)>| {
         unsafe {
@@ -140,16 +146,71 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     assert_eq!(std::fs::read_to_string(&conf_file).unwrap(), "");
     unsafe { std::env::remove_var("FAKE_UNIT_PATH") };
 
-    // Adding an account when `rclone` is missing from PATH fails cleanly without polluting rclone.conf.
-    let empty_bin = d.path().join("empty_bin");
-    std::fs::create_dir_all(&empty_bin).unwrap();
+    // Adding an account when rclone or fusermount3 is missing fails cleanly without polluting rclone.conf.
+    let missing_bin = d.path().join("no_such_bin");
     std::fs::write(&conf_file, "").unwrap();
     unsafe {
-        std::env::set_var("PATH", &empty_bin);
+        std::env::set_var("GDRIVE_SYNC_RCLONE", &missing_bin);
         std::env::set_var("FAKE_FAIL_CMD", "");
     }
     let r = actions::add_account("acc", Some(("id".into(), "secret".into())), |_| {}, &AtomicBool::new(false));
     assert!(r.is_err(), "{r:?}");
     assert!(!conf::exists(&conf::read(), "acc"), "missing rclone must not leave a half-made section behind");
-    unsafe { std::env::set_var("PATH", format!("{}:{orig_path}", d.path().display())) };
+    unsafe {
+        std::env::set_var("GDRIVE_SYNC_RCLONE", &fake_rclone);
+        std::env::set_var("GDRIVE_SYNC_FUSERMOUNT3", &missing_bin);
+    }
+    let r = actions::add_account("acc", Some(("id".into(), "secret".into())), |_| {}, &AtomicBool::new(false));
+    assert!(r.as_ref().is_err_and(|e| e.contains("no_such_bin")), "{r:?}");
+    assert!(!conf::exists(&conf::read(), "acc"), "missing fusermount3 must not leave a half-made section behind");
+    unsafe { std::env::set_var("GDRIVE_SYNC_FUSERMOUNT3", &fake_fusermount3) };
+
+    // New-account OAuth failure rolls back the appended section via `rclone config delete`.
+    std::fs::write(&conf_file, "").unwrap();
+    let (r, _) = run("inactive", "fail", Some(("id".into(), "secret".into())));
+    assert!(r.as_ref().is_err_and(|e| e.contains("access_denied")), "{r:?}");
+    assert!(!conf::exists(&conf::read(), "acc"), "failed new-account OAuth must roll back [acc]");
+
+    // `install_template` rolls back both Created and Upgraded when `daemon-reload` fails.
+    let tpl_path = d.path().join("config/systemd/user/rclone-gdrive@.service");
+    let bak_path = d.path().join("config/systemd/user/rclone-gdrive@.service.bak");
+    let _ = std::fs::remove_file(&tpl_path);
+    let _ = std::fs::remove_file(&bak_path);
+    unsafe { std::env::set_var("FAKE_FAIL_CMD", "daemon-reload") };
+    assert!(systemd::install_template().is_err());
+    assert!(!tpl_path.exists(), "Created template must be removed when daemon-reload fails");
+    let old_tpl = "[Unit]\nX-GdriveSync-Version=0.0.1\n# custom\n";
+    std::fs::write(&tpl_path, old_tpl).unwrap();
+    assert!(systemd::install_template().is_err());
+    assert_eq!(std::fs::read_to_string(&tpl_path).unwrap(), old_tpl, "Upgraded template must restore backup on daemon-reload failure");
+    assert!(!bak_path.exists(), "restored backup must not be left behind");
+    unsafe { std::env::set_var("FAKE_FAIL_CMD", "") };
+
+    // XDG_CONFIG_HOME mismatch (with RCLONE_CONFIG unset) must not suggest `import-environment RCLONE_CONFIG`,
+    // and `$'`-escaped paths from systemd must be rejected explicitly.
+    unsafe {
+        std::env::remove_var("RCLONE_CONFIG");
+        std::env::set_var("FAKE_SERVICE_XDG_CONFIG_HOME", d.path().join("other_config"));
+    }
+    let (r, _) = run("inactive", "ok", Some(("id".into(), "secret".into())));
+    let err = r.unwrap_err();
+    assert!(!err.contains("import-environment"), "XDG mismatch should not suggest RCLONE_CONFIG import: {err}");
+    unsafe {
+        std::env::set_var("FAKE_SERVICE_XDG_CONFIG_HOME", "$'/weird\\npath'");
+    }
+    let (r, _) = run("inactive", "ok", Some(("id".into(), "secret".into())));
+    assert!(r.as_ref().is_err_and(|e| e.contains("XDG_CONFIG_HOME")), "{r:?}");
+    unsafe {
+        std::env::remove_var("FAKE_SERVICE_XDG_CONFIG_HOME");
+        std::env::set_var("RCLONE_CONFIG", &conf_file);
+    }
+
+    // pending_uploads fails closed while unit is genuinely starting, but scans cache in auto-restart (Failed).
+    unsafe {
+        std::env::set_var("FAKE_ACTIVE", "activating");
+        std::env::set_var("FAKE_SUB", "start");
+    }
+    assert!(matches!(actions::pending_uploads("acc"), Pending::Unknown(_)));
+    unsafe { std::env::set_var("FAKE_SUB", "auto-restart") };
+    assert_eq!(actions::pending_uploads("acc"), Pending::Files(0));
 }

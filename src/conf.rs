@@ -28,8 +28,13 @@ pub fn conf_path_from(rclone_config: Option<PathBuf>, xdg_config: Option<PathBuf
         return p;
     }
     let xdg = xdg_config.unwrap_or_else(|| home.join(".config")).join("rclone").join("rclone.conf");
-    let legacy = home.join(".rclone.conf");
-    if !xdg.exists() && legacy.exists() { legacy } else { xdg }
+    if !xdg.exists() && !home.as_os_str().is_empty() {
+        let legacy = home.join(".rclone.conf");
+        if legacy.exists() {
+            return legacy;
+        }
+    }
+    xdg
 }
 
 /// Reads a config file as lossy UTF-8 (tolerating stray non-UTF-8 bytes in unrelated comments/remotes);
@@ -250,6 +255,8 @@ mod tests {
         std::fs::create_dir_all(xdg.parent().unwrap()).unwrap();
         std::fs::write(&xdg, "").unwrap();
         assert_eq!(conf_path_from(None, None, h), xdg);
+        // Empty HOME with explicit XDG_CONFIG_HOME must never probe relative `./.rclone.conf`.
+        assert_eq!(conf_path_from(None, Some(d.path().join("xdg")), Path::new("")), d.path().join("xdg/rclone/rclone.conf"));
     }
 
     #[test]
