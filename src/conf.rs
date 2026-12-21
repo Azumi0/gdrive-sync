@@ -112,6 +112,10 @@ pub fn has_token(text: &str, name: &str) -> bool {
     sections(text).iter().any(|s| s.0 == name && get(s, "token").is_some_and(|t| !t.is_empty()))
 }
 
+pub fn token(text: &str, name: &str) -> Option<String> {
+    sections(text).iter().find(|s| s.0 == name).and_then(|s| get(s, "token")).map(str::to_string)
+}
+
 pub fn exists(text: &str, name: &str) -> bool {
     sections(text).iter().any(|s| s.0 == name)
 }

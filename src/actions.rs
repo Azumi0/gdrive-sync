@@ -163,7 +163,7 @@ pub const RESTORE_FAILED: &str = " (uwaga: nie udało się przywrócić poprzedn
 
 /// The refresh token belongs to the OAuth client, so a new client needs a new login, and the mount a restart (it holds
 /// the old client). A failed or cancelled login leaves rclone's old token in place, so putting the old client back
-/// keeps the account working as before.
+/// keeps the account working as before; if the token did change, the new client stays with it.
 fn switch_client(
     name: &str,
     old: &conf::Client,
@@ -171,8 +171,13 @@ fn switch_client(
     on_url: impl Fn(String) + Send + 'static,
     cancel: &AtomicBool,
 ) -> Result<AddOutcome, String> {
+    let old_token = conf::token(&conf::read_checked()?, name);
     conf::set_client(name, new)?;
     if let Err(mut e) = login::authorize(name, on_url, cancel) {
+        // A cancel can land after rclone stored the new client's token: the old key would not match it.
+        if conf::read_checked().is_ok_and(|t| conf::token(&t, name) != old_token) {
+            return Err(e);
+        }
         if let Err(re) = conf::set_client(name, old) {
             e.push_str(&format!("{RESTORE_FAILED} w [{name}]: {re})"));
         }
