@@ -1,7 +1,7 @@
 import { Button, ListView, ProgressIndicator } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { AppState, AccountRow, TransferRow, Health, TransferKind } from "state.slint";
-import { AddDialog, RemoveDialog, MessageDialog } from "dialogs.slint";
+import { AddDialog, RemoveDialog, StopDialog, MessageDialog } from "dialogs.slint";
 
 export { AppState, AccountRow, TransferRow, Health, TransferKind }
 
@@ -19,7 +19,6 @@ component IconButton inherits Rectangle {
     in property <color> hover-color: Theme.accent;
     in property <bool> enabled: true;
     callback clicked;
-    property <bool> shown;
     width: 28px;
     height: 28px;
     border-radius: Theme.radius-s;
@@ -37,42 +36,49 @@ component IconButton inherits Rectangle {
     touch := TouchArea {
         mouse-cursor: root.enabled ? pointer : default;
         clicked => { if (root.enabled) { root.clicked(); } }
-        changed has-hover => {
-            if (!self.has-hover) {
-                root.shown = false;
-                tip-popup.close();
-            }
+    }
+    // Built-in tooltip: an input-transparent overlay, so it never steals hover from the button
+    // (a plain PopupWindow does, which made the button flicker and lose its highlight).
+    Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+component ChipButton inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    // true right after the action succeeded (green, check icon)
+    in property <bool> done;
+    callback clicked;
+    height: 28px;
+    width: row.preferred-width;
+    border-radius: Theme.radius-s;
+    border-width: 1px;
+    border-color: root.done ? Theme.success.transparentize(0.5) : touch.has-hover ? Theme.accent : Theme.border;
+    background: root.done ? Theme.success.transparentize(0.88) : touch.has-hover ? Theme.surface-hover : Theme.surface-raised;
+    animate background, border-color { duration: 150ms; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 12px;
+        spacing: 6px;
+        Image {
+            source: root.icon;
+            width: 14px;
+            height: 14px;
+            y: (parent.height - self.height) / 2;
+            colorize: root.done ? Theme.success : touch.has-hover ? Theme.accent : Theme.text-muted;
+        }
+        Text {
+            text: root.text;
+            color: root.done ? Theme.success : Theme.text;
+            font-size: Theme.font-small;
+            vertical-alignment: center;
         }
     }
-    Timer {
-        interval: 350ms;
-        running: touch.has-hover && !root.shown;
-        triggered => {
-            root.shown = true;
-            tip-popup.show();
-        }
-    }
-    tip-popup := PopupWindow {
-        close-policy: PopupClosePolicy.no-auto-close;
-        x: root.width - self.width;
-        y: root.height + 4px;
-        width: tip-text.preferred-width + 2 * Theme.space-m;
-        height: 28px;
-        Rectangle {
-            background: Theme.surface-raised;
-            border-radius: Theme.radius-s;
-            border-width: 1px;
-            border-color: Theme.border;
-            drop-shadow-blur: 12px;
-            drop-shadow-color: #00000080;
-            tip-text := Text {
-                text: root.tip;
-                color: Theme.text;
-                font-size: Theme.font-small;
-                vertical-alignment: center;
-                horizontal-alignment: center;
-            }
-        }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
     }
 }
 
@@ -123,6 +129,7 @@ component AccountItem inherits Rectangle {
     in property <AccountRow> item;
     callback reconnect();
     callback launch();
+    callback halt();
     callback open-folder();
     callback remove();
     callback copy-diag();
@@ -181,10 +188,14 @@ component AccountItem inherits Rectangle {
                 width: 128px;
                 spacing: 2px;
                 alignment: end;
-                IconButton {
+                if root.item.health == Health.running || root.item.health == Health.starting : IconButton {
+                    icon: @image-url("icons/stop.svg");
+                    tip: root.item.queued > 0 ? "Zatrzymaj usługę (w kolejce są pliki, zapytam o potwierdzenie)" : "Zatrzymaj usługę (nie wystartuje po zalogowaniu)";
+                    clicked => { root.halt(); }
+                }
+                if root.item.health == Health.stopped || root.item.health == Health.failed : IconButton {
                     icon: @image-url("icons/play.svg");
-                    tip: root.item.health == Health.running ? "Usługa już działa" : root.item.health == Health.starting ? "Usługa się uruchamia" : "Uruchom usługę";
-                    enabled: root.item.health != Health.running && root.item.health != Health.starting;
+                    tip: "Uruchom usługę (i włącz start po zalogowaniu)";
                     clicked => { root.launch(); }
                 }
                 IconButton {
@@ -217,11 +228,16 @@ component AccountItem inherits Rectangle {
                 font-size: Theme.font-small;
                 wrap: word-wrap;
             }
-            if root.item.health == Health.failed : Button {
-                text: root.copied ? "Skopiowano ✓" : "Kopiuj prompt diagnostyczny";
-                clicked => {
-                    root.copy-diag();
-                    root.copied = true;
+            if root.item.health == Health.failed : VerticalLayout {
+                alignment: start;
+                ChipButton {
+                    text: root.copied ? "Skopiowano do schowka" : "Kopiuj prompt diagnostyczny";
+                    icon: root.copied ? @image-url("icons/check.svg") : @image-url("icons/copy.svg");
+                    done: root.copied;
+                    clicked => {
+                        root.copy-diag();
+                        root.copied = true;
+                    }
                 }
             }
         }
@@ -365,6 +381,7 @@ export component AppWindow inherits Window {
                             item: acc;
                             reconnect => { AppState.reconnect(acc.name); }
                             launch => { AppState.start(acc.name); }
+            halt => { AppState.stop(acc.name); }
                             open-folder => { AppState.open-folder(acc.name); }
                             remove => { AppState.remove-ask(acc.name); }
             copy-diag => { AppState.copy-diagnosis(acc.name); }
@@ -411,5 +428,6 @@ export component AppWindow inherits Window {
 
     if AppState.add-visible : AddDialog { }
     if AppState.remove-visible : RemoveDialog { }
+    if AppState.stop-visible : StopDialog { }
     if AppState.message-visible : MessageDialog { }
 }

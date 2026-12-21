@@ -42,6 +42,11 @@ export global AppState {
     in property <string> remove-name;
     in property <int> remove-queued;
 
+    // stop confirmation (only asked while uploads are queued)
+    in property <bool> stop-visible;
+    in property <string> stop-name;
+    in property <int> stop-queued;
+
     in property <bool> message-visible;
     in property <string> message-title;
     in property <string> message-text;
@@ -53,6 +58,9 @@ export global AppState {
     callback add-cancel();
     callback reconnect(string);
     callback start(string);
+    callback stop(string);
+    callback stop-confirm();
+    callback stop-cancel();
     callback open-folder(string);
     callback open-url(string);
     callback remove-ask(string);

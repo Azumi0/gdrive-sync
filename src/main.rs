@@ -1,7 +1,7 @@
 use gdrive_sync::collect::{Account, Collector, Health as Sys, human_size};
 use gdrive_sync::rc::Kind;
 use gdrive_sync::{actions, conf, diag, systemd};
-use slint::{ComponentHandle, VecModel};
+use slint::{ComponentHandle, Model, VecModel};
 use std::cell::RefCell;
 use std::process::Command;
 use std::rc::Rc;
@@ -16,6 +16,23 @@ thread_local! {
     static MODELS: RefCell<Option<(Rc<VecModel<AccountRow>>, Rc<VecModel<TransferRow>>)>> = const { RefCell::new(None) };
     // Pending uploads per account from the latest poll, to warn before a removal.
     static QUEUES: RefCell<Vec<(String, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Update a list model row by row. `set_vec` would rebuild every row, and a rebuilt row loses its
+/// hover state (and restarts its tooltip), which happened on every poll.
+fn sync<T: Clone + PartialEq + 'static>(m: &VecModel<T>, new: Vec<T>) {
+    for (i, row) in new.iter().enumerate() {
+        if i < m.row_count() {
+            if m.row_data(i).as_ref() != Some(row) {
+                m.set_row_data(i, row.clone());
+            }
+        } else {
+            m.push(row.clone());
+        }
+    }
+    while m.row_count() > new.len() {
+        m.remove(m.row_count() - 1);
+    }
 }
 
 fn pending(a: &Account) -> usize {
@@ -60,8 +77,17 @@ fn apply(ui: &AppWindow, accounts: Vec<Account>) {
     QUEUES.with(|q| *q.borrow_mut() = accounts.iter().map(|a| (a.name.clone(), pending(a))).collect());
     MODELS.with(|m| {
         if let Some((am, tm)) = m.borrow().as_ref() {
-            am.set_vec(rows);
-            tm.set_vec(transfers.into_iter().map(|(_, r)| r).collect::<Vec<_>>());
+            sync(am, rows);
+            sync(tm, transfers.into_iter().map(|(_, r)| r).collect());
+        }
+    });
+}
+
+fn stop_in_background(w: &slint::Weak<AppWindow>, name: String) {
+    let w = w.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = systemd::disable_now(&name) {
+            show_message(&w, "Nie udało się zatrzymać usługi", e);
         }
     });
 }
@@ -200,6 +226,34 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let w = ui.as_weak();
+        st.on_stop(move |name| {
+            let ui = w.upgrade().unwrap();
+            let st = ui.global::<AppState>();
+            let queued = QUEUES.with(|q| q.borrow().iter().find(|(n, _)| n.as_str() == name.as_str()).map(|(_, c)| *c).unwrap_or(0));
+            if queued == 0 {
+                stop_in_background(&w, name.to_string());
+            } else {
+                st.set_stop_name(name);
+                st.set_stop_queued(queued as i32);
+                st.set_stop_visible(true);
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        st.on_stop_cancel(move || w.upgrade().unwrap().global::<AppState>().set_stop_visible(false));
+    }
+    {
+        let w = ui.as_weak();
+        st.on_stop_confirm(move || {
+            let ui = w.upgrade().unwrap();
+            let st = ui.global::<AppState>();
+            st.set_stop_visible(false);
+            stop_in_background(&w, st.get_stop_name().to_string());
+        });
+    }
+    {
+        let w = ui.as_weak();
         st.on_copy_diagnosis(move |name| {
             let ui = w.upgrade().unwrap();
             ui.global::<AppState>().set_clip_text(diag::prompt(&name).into());
@@ -259,4 +313,22 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     ui.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contents(m: &VecModel<i32>) -> Vec<i32> {
+        (0..m.row_count()).map(|i| m.row_data(i).unwrap()).collect()
+    }
+
+    #[test]
+    fn sync_makes_the_model_equal_to_the_new_rows() {
+        let m = VecModel::from(vec![1, 2, 3]);
+        for new in [vec![1, 2, 3], vec![1, 9, 3], vec![1, 9, 3, 4, 5], vec![7], vec![]] {
+            sync(&m, new.clone());
+            assert_eq!(contents(&m), new);
+        }
+    }
 }

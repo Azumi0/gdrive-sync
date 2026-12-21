@@ -40,7 +40,7 @@ Upewnij się, że `~/.local/bin` jest w `PATH`. Uruchom `gdrive-sync` albo wybie
 
 1. **Dodaj konto**: podaj nazwę (litery, cyfry, `_`, `-`), Client ID i Client secret, kliknij „Zaloguj w przeglądarce” i zezwól na dostęp. Aplikacja zapisuje konto w `~/.config/rclone/rclone.conf`, instaluje szablon usługi i włącza usługę. Pliki pojawiają się w `~/GoogleDrive/<nazwa>`. Dla drugiego konta Client ID i secret są podpowiadane.
 2. **Okno główne**: liczba kont, stan każdego z nich (działa / uruchamianie / zatrzymane / błąd z ostatnią linią logu), liczba plików w kolejce i lista przesyłanych plików z postępem. Lista odświeża się co 2 s.
-3. **Przyciski przy koncie**: uruchom usługę, otwórz folder, zaloguj ponownie, usuń konto.
+3. **Przyciski przy koncie** (każdy ma podpowiedź po najechaniu, także gdy jest nieaktywny): zatrzymaj/uruchom usługę, otwórz folder, zaloguj ponownie, usuń konto. „Zatrzymaj” wyłącza też start po zalogowaniu (`systemctl --user disable --now`), a „Uruchom” go przywraca (`enable --now`). Gdy w kolejce są pliki, zatrzymanie wymaga potwierdzenia. Przy koncie w stanie „błąd” przycisk „Kopiuj prompt diagnostyczny” kopiuje do schowka gotowy prompt dla Claude Code (ścieżki, komendy, ostatnie linie logu rclone, bez sekretów).
 4. **Usuń konto** zatrzymuje usługę i kasuje konto z rclone (razem z tokenem). Pliki na Dysku nie są ruszane. Dostęp aplikacji możesz dodatkowo odebrać na [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
 
 Kolejka wysyłania:

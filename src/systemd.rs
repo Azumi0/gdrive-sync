@@ -85,7 +85,7 @@ pub fn enable_now(account: &str) -> Result<(), String> {
 
 pub fn start(account: &str) -> Result<(), String> {
     let _ = systemctl(&["reset-failed", &unit(account)]);
-    systemctl(&["start", &unit(account)]).map(|_| ())
+    systemctl(&["enable", "--now", &unit(account)]).map(|_| ())
 }
 
 pub fn restart(account: &str) -> Result<(), String> {

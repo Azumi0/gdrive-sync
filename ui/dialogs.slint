@@ -156,6 +156,33 @@ export component RemoveDialog inherits Modal {
     }
 }
 
+export component StopDialog inherits Modal {
+    Text {
+        text: "Zatrzymać konto „\{AppState.stop-name}”?";
+        font-size: Theme.font-heading;
+        font-weight: 600;
+        color: Theme.text;
+    }
+    Text {
+        text: "\{AppState.stop-queued} plików czeka na wysłanie. Zatrzymanie nie kończy wysyłania: pliki zostaną wysłane dopiero po ponownym uruchomieniu usługi (przyciskiem Uruchom). Usługa nie wystartuje sama po zalogowaniu, dopóki jej nie uruchomisz.";
+        wrap: word-wrap;
+        color: Theme.warning;
+    }
+    HorizontalLayout {
+        spacing: Theme.space-s;
+        alignment: end;
+        Button {
+            text: "Anuluj";
+            clicked => { AppState.stop-cancel(); }
+        }
+        Button {
+            text: "Zatrzymaj";
+            primary: true;
+            clicked => { AppState.stop-confirm(); }
+        }
+    }
+}
+
 export component MessageDialog inherits Modal {
     Text {
         text: AppState.message-title;
