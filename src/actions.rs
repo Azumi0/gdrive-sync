@@ -230,27 +230,61 @@ pub fn remove_account(name: &str) -> Result<(), String> {
     if !conf::valid_name(name) || !conf::managed_remotes(&text).iter().any(|n| n == name) {
         return Err("To konto nie jest zarządzane przez tę aplikację; usuń je ręcznie przez rclone.".into());
     }
-    // Stopping the service does not flush the upload queue; unsent files would be stranded in the cache
-    // once the token is gone. Check before stopping so we don't needlessly stop an active mount.
-    may_remove(pending_uploads(name))?;
-    systemd::disable_now(name)?;
-    // Re-check the stopped cache after unmount: files open for writing or modified between the pre-check
-    // and unmount only become visible as dirty entries once closed/unmounted.
-    may_remove(pending_in_default_cache(name))?;
-    let out = Command::new("rclone").args(["config", "delete", name]).output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    remove_with(name, &mut System)
+}
+
+/// The side effects of removing an account, behind a trait so the test can check their order.
+trait RemoveSteps {
+    fn pending_live(&mut self, name: &str) -> Pending;
+    fn stop(&mut self, name: &str) -> Result<(), String>;
+    fn pending_cache(&mut self, name: &str) -> Pending;
+    fn delete_remote(&mut self, name: &str) -> Result<(), String>;
+    fn clean_up(&mut self, name: &str);
+}
+
+struct System;
+
+impl RemoveSteps for System {
+    fn pending_live(&mut self, name: &str) -> Pending {
+        pending_uploads(name)
     }
-    let _ = std::fs::remove_dir(systemd::mount_dir(name)); // only succeeds when empty
-    let _ = std::fs::remove_file(rc::socket_path(name));
-    // The account's cache (up to the 10G limit) is useless without the account; nothing in it is unsent (checked above).
-    for root in cache_roots().unwrap_or_default() {
-        for sub in ["vfs", "vfsMeta"] {
-            for d in account_dirs(&root, sub, name).unwrap_or_default() {
-                let _ = std::fs::remove_dir_all(d);
+    fn stop(&mut self, name: &str) -> Result<(), String> {
+        systemd::disable_now(name)
+    }
+    fn pending_cache(&mut self, name: &str) -> Pending {
+        pending_in_default_cache(name)
+    }
+    fn delete_remote(&mut self, name: &str) -> Result<(), String> {
+        let out = Command::new("rclone").args(["config", "delete", name]).output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(())
+    }
+    fn clean_up(&mut self, name: &str) {
+        let _ = std::fs::remove_dir(systemd::mount_dir(name)); // only succeeds when empty
+        let _ = std::fs::remove_file(rc::socket_path(name));
+        // The account's cache (up to the 10G limit) is useless without the account; nothing in it is unsent (checked before).
+        for root in cache_roots().unwrap_or_default() {
+            for sub in ["vfs", "vfsMeta"] {
+                for d in account_dirs(&root, sub, name).unwrap_or_default() {
+                    let _ = std::fs::remove_dir_all(d);
+                }
             }
         }
     }
+}
+
+fn remove_with(name: &str, s: &mut impl RemoveSteps) -> Result<(), String> {
+    // Stopping the service does not flush the upload queue; unsent files would be stranded in the cache
+    // once the token is gone. Check before stopping so we don't needlessly stop an active mount.
+    may_remove(s.pending_live(name))?;
+    s.stop(name)?;
+    // Re-check the stopped cache after unmount: files open for writing or modified between the pre-check
+    // and unmount only become visible as dirty entries once closed/unmounted.
+    may_remove(s.pending_cache(name))?;
+    s.delete_remote(name)?;
+    s.clean_up(name);
     Ok(())
 }
 
@@ -337,6 +371,51 @@ mod tests {
         assert!(may_remove(Pending::Files(0)).is_ok());
         assert!(may_remove(Pending::Files(2)).is_err());
         assert!(may_remove(Pending::Unknown("x".into())).is_err());
+    }
+
+    /// Records each step; `fail` names the step that reports unsent files or an error.
+    struct Fake {
+        fail: &'static str,
+        log: Vec<&'static str>,
+    }
+
+    impl Fake {
+        fn step(&mut self, s: &'static str) -> bool {
+            self.log.push(s);
+            self.fail == s
+        }
+    }
+
+    impl RemoveSteps for Fake {
+        fn pending_live(&mut self, _: &str) -> Pending {
+            Pending::Files(if self.step("pending_live") { 2 } else { 0 })
+        }
+        fn stop(&mut self, _: &str) -> Result<(), String> {
+            if self.step("stop") { Err("x".into()) } else { Ok(()) }
+        }
+        fn pending_cache(&mut self, _: &str) -> Pending {
+            if self.step("pending_cache") { Pending::Unknown("x".into()) } else { Pending::Files(0) }
+        }
+        fn delete_remote(&mut self, _: &str) -> Result<(), String> {
+            if self.step("delete_remote") { Err("x".into()) } else { Ok(()) }
+        }
+        fn clean_up(&mut self, _: &str) {
+            self.step("clean_up");
+        }
+    }
+
+    #[test]
+    fn remove_checks_before_each_destructive_step_and_stops_at_the_first_failure() {
+        let all = ["pending_live", "stop", "pending_cache", "delete_remote", "clean_up"];
+        let mut ok = Fake { fail: "", log: vec![] };
+        assert!(remove_with("acc", &mut ok).is_ok());
+        assert_eq!(ok.log, all);
+        // A failing step is the last one run: the remote and the cache survive anything unsent or unknown.
+        for (i, step) in all[..4].iter().enumerate() {
+            let mut f = Fake { fail: step, log: vec![] };
+            assert!(remove_with("acc", &mut f).is_err(), "{step}");
+            assert_eq!(f.log, all[..=i], "{step}");
+        }
     }
 
     #[test]
