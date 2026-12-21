@@ -124,6 +124,9 @@ pub fn add_account(
     }
 }
 
+/// Marks an error whose rollback of a new account's section failed: the GUI shows it even after a cancel.
+pub const ROLLBACK_FAILED: &str = " (uwaga: nie udało się wycofać wpisu";
+
 fn new_account(name: &str, c: &conf::Client, on_url: impl Fn(String) + Send + 'static, cancel: &AtomicBool) -> Result<AddOutcome, String> {
     // Checked here, not only in the form: the rollback below deletes the remote, which must never be the user's own.
     if conf::exists(&conf::read_checked()?, name) {
@@ -138,10 +141,10 @@ fn new_account(name: &str, c: &conf::Client, on_url: impl Fn(String) + Send + 's
         match Command::new(systemd::rclone_bin()).args(["config", "delete", name]).output() {
             Ok(out) if out.status.success() => {}
             Ok(out) => {
-                e.push_str(&format!(" (uwaga: nie udało się wycofać wpisu [{name}] z rclone.conf: {})", cmd_err(&out)));
+                e.push_str(&format!("{ROLLBACK_FAILED} [{name}] z rclone.conf: {})", cmd_err(&out)));
             }
             Err(del_err) => {
-                e.push_str(&format!(" (uwaga: nie udało się wycofać wpisu [{name}] z rclone.conf: {del_err})"));
+                e.push_str(&format!("{ROLLBACK_FAILED} [{name}] z rclone.conf: {del_err})"));
             }
         }
         return Err(e);

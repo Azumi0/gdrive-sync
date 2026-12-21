@@ -371,8 +371,15 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                         Err(e) if was_cancelled => {
                             st.set_add_visible(false);
-                            if e.contains(actions::RESTORE_FAILED) {
-                                st.set_message_title("Nie udało się przywrócić poprzedniego klucza".into());
+                            let title = if e.contains(actions::RESTORE_FAILED) {
+                                Some("Nie udało się przywrócić poprzedniego klucza")
+                            } else if e.contains(actions::ROLLBACK_FAILED) {
+                                Some("Nie udało się wycofać nowego konta")
+                            } else {
+                                None
+                            };
+                            if let Some(title) = title {
+                                st.set_message_title(title.into());
                                 st.set_message_text(e.into());
                                 st.set_message_visible(true);
                             }

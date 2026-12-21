@@ -19,6 +19,7 @@ if [ "$1" = version ]; then
   exit 0
 fi
 if [ "$1" = config ] && [ "$2" = delete ]; then
+  [ -n "$FAKE_DELETE_FAIL" ] && { echo "delete refused" >&2; exit 1; }
   : > "$RCLONE_CONFIG"
   exit 0
 fi
@@ -292,6 +293,13 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     let (r, _) = run("inactive", "fail", Login::New(client("id", false)));
     assert!(r.as_ref().is_err_and(|e| e.contains("access_denied")), "{r:?}");
     assert!(!conf::exists(&conf::read(), "acc"), "failed new-account OAuth must roll back [acc]");
+
+    // A rollback that fails is said in the error, which the GUI shows even after a cancel.
+    std::fs::write(&conf_file, "").unwrap();
+    unsafe { std::env::set_var("FAKE_DELETE_FAIL", "1") };
+    let (r, _) = run("inactive", "fail", Login::New(client("id", false)));
+    unsafe { std::env::remove_var("FAKE_DELETE_FAIL") };
+    assert!(r.as_ref().is_err_and(|e| e.contains(actions::ROLLBACK_FAILED) && e.contains("delete refused")), "{r:?}");
 
     // `install_template` rolls back both Created and Upgraded when `daemon-reload` fails.
     let tpl_path = d.path().join("config/systemd/user/rclone-gdrive@.service");
