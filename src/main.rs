@@ -275,18 +275,6 @@ fn main() -> Result<(), slint::PlatformError> {
             let name = st.get_add_name().trim().to_string();
             let locked = st.get_add_name_locked();
             let (id, secret) = (st.get_add_client_id().trim().to_string(), st.get_add_client_secret().trim().to_string());
-            let form = |own| conf::Client { id: id.clone(), secret: secret.clone(), own };
-            let global = |(id, secret): (String, String)| conf::Client { id, secret, own: false };
-            // Without a global key the form's key is used (the first account's then becomes global), and a re-login keeps
-            // the account's key, as before Settings existed.
-            let login = match (locked, settings::load(), st.get_add_own_client()) {
-                (false, None, _) => Login::New(form(false)),
-                (false, Some(g), false) => Login::New(global(g)),
-                (false, Some(_), true) => Login::New(form(true)),
-                (true, None, _) => Login::Again(None),
-                (true, Some(g), false) => Login::Again(Some(global(g))),
-                (true, Some(_), true) => Login::Again(Some(form(true))),
-            };
             let text = match conf::read_checked() {
                 Ok(t) => t,
                 Err(e) => {
@@ -294,6 +282,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     return;
                 }
             };
+            let current = if locked { conf::account_client(&text, &name) } else { None };
+            let (login, switches) = actions::form_login(locked, settings::load(), st.get_add_own_client(), (&id, &secret), current.as_ref());
             let bad_cred = matches!(&login, Login::New(c) | Login::Again(Some(c)) if !(conf::valid_cred(&c.id) && conf::valid_cred(&c.secret)));
             let err = if !conf::valid_name(&name) {
                 Some("Nazwa: 1–32 znaków, zaczyna się od litery lub cyfry, dalej litery, cyfry, _ lub -.")
@@ -309,13 +299,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             }
             // Switching the key restarts the mount: say so once, and go on at the second click.
-            if let Login::Again(Some(c)) = &login {
-                let switches = conf::account_client(&text, &name).is_some_and(|cur| (&cur.id, &cur.secret) != (&c.id, &c.secret));
-                if switches && st.get_add_warning().is_empty() {
-                    st.set_add_error("".into());
-                    st.set_add_warning(format!("Zmiana klucza OAuth: po zalogowaniu usługa {name} zostanie zrestartowana, a pliki otwarte w ~/GoogleDrive/{name} zostaną zamknięte. Niewysłane pliki wyślą się po restarcie.").into());
-                    return;
-                }
+            if switches && st.get_add_warning().is_empty() {
+                st.set_add_error("".into());
+                st.set_add_warning(format!("Zmiana klucza OAuth: po zalogowaniu usługa {name} zostanie zrestartowana, a pliki otwarte w ~/GoogleDrive/{name} zostaną zamknięte. Niewysłane pliki wyślą się po restarcie.").into());
+                return;
             }
             // Also held by a removal, so a re-login can never restart a mount that is being removed.
             let Some(guard) = try_acquire(&login_running) else {
@@ -346,6 +333,14 @@ fn main() -> Result<(), slint::PlatformError> {
                     match result {
                         Ok(AddOutcome::Ready) => {
                             st.set_add_visible(false);
+                            // The cancel came after the new key's login landed: the switch stands, which the user did not expect.
+                            if was_cancelled && switches {
+                                st.set_message_title("Klucz OAuth został zmieniony".into());
+                                st.set_message_text(format!(
+                                    "Logowanie nowym kluczem zakończyło się, zanim anulowanie zadziałało, więc konto {name} zostało na nowym kluczu, a jego usługa została zrestartowana."
+                                ).into());
+                                st.set_message_visible(true);
+                            }
                         }
                         Ok(AddOutcome::KeptRunning) => {
                             st.set_add_visible(false);

@@ -151,6 +151,13 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     // The first account's key became the global key.
     assert_eq!(settings::load(), Some(("id".into(), "id-secret".into())));
 
+    // A switch whose restart fails: the new login is kept and the service error is reported (no account was created).
+    unsafe { std::env::set_var("FAKE_FAIL_CMD", "restart") };
+    let (r, calls) = run("active", "ok", Login::Again(Some(client("id2", true))));
+    unsafe { std::env::set_var("FAKE_FAIL_CMD", "") };
+    assert!(matches!(&r, Ok(AddOutcome::ServiceError { created: false, .. })), "{r:?} {calls}");
+    assert_eq!(conf::account_client(&conf::read(), "acc"), Some(client("id2", true)));
+
     // Switching to another key: written before rclone runs (rclone takes it from rclone.conf), then the mount is
     // restarted although it runs, since it holds the old client and could not refresh the new token.
     let seen = d.path().join("seen");
@@ -173,6 +180,10 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
         assert!(!calls.contains("restart"), "{calls}");
         assert_eq!(conf::account_client(&conf::read(), "acc"), Some(client("new", own)));
     }
+    // The marker is written only after the login: a failed one leaves it as it was.
+    let (r, _) = run("active", "fail", Login::Again(Some(client("new", false))));
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(conf::account_client(&conf::read(), "acc"), Some(client("new", true)));
 
     // A failed or cancelled switch puts the previous key and marker back and restarts nothing.
     let (r, calls) = run("active", "fail", Login::Again(Some(client("id", false))));

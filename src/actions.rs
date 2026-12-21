@@ -84,12 +84,31 @@ fn check_service_sees_same_conf() -> Result<(), String> {
 }
 
 /// What the add / re-login form asks for.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Login {
     /// A new account on this OAuth client.
     New(conf::Client),
     /// A re-login. Some = the client the account should be on; when its id or secret differs from the current one, the account is switched.
     Again(Option<conf::Client>),
+}
+
+/// What the add / re-login form submits, and whether it switches the account's key (the form confirms that first: it
+/// restarts the mount). `form` is the key typed in the form, `current` the account's key in rclone.conf.
+pub fn form_login(locked: bool, global: Option<(String, String)>, own: bool, form: (&str, &str), current: Option<&conf::Client>) -> (Login, bool) {
+    let typed = |own| conf::Client { id: form.0.to_string(), secret: form.1.to_string(), own };
+    let global_client = |(id, secret): (String, String)| conf::Client { id, secret, own: false };
+    // Without a global key the form's key is used (the first account's then becomes global), and a re-login keeps
+    // the account's key, as before Settings existed.
+    let login = match (locked, global, own) {
+        (false, None, _) => Login::New(typed(false)),
+        (false, Some(g), false) => Login::New(global_client(g)),
+        (false, Some(_), true) => Login::New(typed(true)),
+        (true, None, _) => Login::Again(None),
+        (true, Some(g), false) => Login::Again(Some(global_client(g))),
+        (true, Some(_), true) => Login::Again(Some(typed(true))),
+    };
+    let switches = matches!((&login, current), (Login::Again(Some(c)), Some(cur)) if !conf::same_key(cur, &c.id, &c.secret));
+    (login, switches)
 }
 
 pub fn add_account(
@@ -111,14 +130,16 @@ pub fn add_account(
         Login::New(c) => new_account(name, &c, on_url, cancel),
         Login::Again(Some(c)) => {
             let current = conf::account_client(&conf::read_checked()?, name).ok_or_else(|| format!("brak konta [{name}] w rclone.conf"))?;
-            if (&current.id, &current.secret) != (&c.id, &c.secret) {
+            if !conf::same_key(&current, &c.id, &c.secret) {
                 return switch_client(name, &current, &c, on_url, cancel);
             }
-            // Only the marker differs: the token still matches the key, so nothing needs a restart.
+            // Only the marker differs: the token still matches the key, so nothing needs a restart. Written after the
+            // login, so a failed or cancelled one changes nothing.
+            let outcome = relogin(name, on_url, cancel)?;
             if current.own != c.own {
                 conf::set_client(name, &c)?;
             }
-            relogin(name, on_url, cancel)
+            Ok(outcome)
         }
         Login::Again(None) => relogin(name, on_url, cancel),
     }
@@ -600,6 +621,27 @@ mod tests {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn form_login_picks_the_key_and_flags_only_a_real_switch() {
+        let c = |id: &str, secret: &str, own| conf::Client { id: id.into(), secret: secret.into(), own };
+        let g = || Some(("g".to_string(), "gs".to_string()));
+        let form = ("f", "fs");
+        // New accounts never switch.
+        assert_eq!(form_login(false, None, true, form, None), (Login::New(c("f", "fs", false)), false));
+        assert_eq!(form_login(false, g(), false, form, None), (Login::New(c("g", "gs", false)), false));
+        assert_eq!(form_login(false, g(), true, form, None), (Login::New(c("f", "fs", true)), false));
+        // Re-login without a global key keeps the account's key.
+        assert_eq!(form_login(true, None, false, form, Some(&c("x", "xs", false))), (Login::Again(None), false));
+        // Re-login onto the global key: a switch only when the id or the secret differs.
+        assert_eq!(form_login(true, g(), false, form, Some(&c("x", "xs", false))), (Login::Again(Some(c("g", "gs", false))), true));
+        assert_eq!(form_login(true, g(), false, form, Some(&c("g", "old", false))).1, true, "a rotated secret switches");
+        assert_eq!(form_login(true, g(), false, form, Some(&c("g", "gs", true))).1, false, "a marker-only change does not");
+        // Re-login onto its own key.
+        assert_eq!(form_login(true, g(), true, form, Some(&c("g", "gs", false))), (Login::Again(Some(c("f", "fs", true))), true));
+        assert_eq!(form_login(true, g(), true, form, Some(&c("f", "fs", true))).1, false);
+        assert_eq!(form_login(true, g(), true, form, None).1, false, "no account to compare with");
     }
 
     #[test]

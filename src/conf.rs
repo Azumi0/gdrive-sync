@@ -167,7 +167,12 @@ pub fn account_client(text: &str, name: &str) -> Option<Client> {
 /// An account that follows the global key but was logged in with another client (an older global key): it keeps
 /// working on its old token until re-logged.
 pub fn is_stale(c: &Client, global: Option<&(String, String)>) -> bool {
-    !c.own && global.is_some_and(|(id, _)| *id != c.id)
+    !c.own && global.is_some_and(|(id, secret)| !same_key(c, id, secret))
+}
+
+/// The one rule for "same OAuth client": a new id or a rotated secret both need a new login.
+pub fn same_key(c: &Client, id: &str, secret: &str) -> bool {
+    c.id == id && c.secret == secret
 }
 
 pub fn new_section(name: &str, c: &Client) -> String {
@@ -395,7 +400,8 @@ mod tests {
         let g = ("new".to_string(), "s".to_string());
         assert!(is_stale(&client("old", "s", false), Some(&g)));
         assert!(is_stale(&client("", "", false), Some(&g)));
-        assert!(!is_stale(&client("new", "other-secret", false), Some(&g)));
+        assert!(is_stale(&client("new", "rotated", false), Some(&g)), "a rotated secret needs a re-login too");
+        assert!(!is_stale(&client("new", "s", false), Some(&g)));
         assert!(!is_stale(&client("old", "s", true), Some(&g)));
         assert!(!is_stale(&client("old", "s", false), None));
     }
