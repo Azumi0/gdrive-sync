@@ -260,7 +260,9 @@ pub fn write_private(path: &Path, text: &str) -> io::Result<()> {
 /// Puts account `name` on client `c`: written straight into the file (never via `rclone config update`, whose
 /// arguments `ps` would show), an empty id/secret removing the key and `own` setting or removing the marker.
 pub fn set_client_in(path: &Path, name: &str, c: &Client) -> Result<(), String> {
-    let text = read_raw(path).map_err(|e| format!("nie można odczytać {}: {e}", path.display()))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("nie można odczytać {}: {e}", path.display()))?;
+    // The whole file is written back: a lossy read would turn other remotes' non-UTF-8 bytes into U+FFFD for good.
+    let text = String::from_utf8(bytes).map_err(|_| format!("{} zawiera bajty spoza UTF-8; aplikacja go nie zmieni, żeby ich nie uszkodzić", path.display()))?;
     if is_encrypted(&text) {
         return Err("zaszyfrowany plik rclone.conf nie jest obsługiwany przez tę aplikację".into());
     }
@@ -443,5 +445,16 @@ mod tests {
         std::fs::write(&p, orig).unwrap();
         assert!(set_client_in(&p, "acc", &client("i", "s", false)).is_err());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), orig);
+    }
+
+    #[test]
+    fn set_client_refuses_non_utf8_and_leaves_the_file_byte_identical() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("rclone.conf");
+        let orig = [b"[other]\ntype = local\n# \xff legacy\n\n".as_slice(), new_section("acc", &client("i", "s", false)).as_bytes()].concat();
+        std::fs::write(&p, &orig).unwrap();
+        let err = set_client_in(&p, "acc", &client("new", "news", true)).unwrap_err();
+        assert!(err.contains("UTF-8"), "{err}");
+        assert_eq!(std::fs::read(&p).unwrap(), orig);
     }
 }
