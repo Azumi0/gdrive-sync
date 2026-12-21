@@ -108,7 +108,7 @@ pub fn add_account(
         // Check required service binaries before mutating systemd or rclone.conf so a missing binary never leaves a broken section behind.
         check_service_binaries()?;
         systemd::install_template()?;
-        conf::append_section(&conf::new_section(name, &id, &secret)).map_err(|e| format!("nie można zapisać rclone.conf: {e}"))?;
+        conf::append_section(&conf::new_section(name, &conf::Client { id, secret, own: false })).map_err(|e| format!("nie można zapisać rclone.conf: {e}"))?;
     }
     if let Err(mut e) = login::authorize(name, on_url, cancel) {
         if created {

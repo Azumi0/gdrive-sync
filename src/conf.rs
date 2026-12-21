@@ -1,4 +1,4 @@
-//! Reading and extending rclone.conf. The OAuth client secret is written here directly
+//! Reading, extending and rewriting rclone.conf. The OAuth client secret is written here directly
 //! (never passed on a command line, where `ps` would show it); the token is added by rclone itself.
 
 use std::io::{self, Write};
@@ -141,8 +141,69 @@ pub fn existing_client(text: &str) -> Option<(String, String)> {
         })
 }
 
-pub fn new_section(name: &str, client_id: &str, client_secret: &str) -> String {
-    format!("[{name}]\ntype = drive\nclient_id = {client_id}\nclient_secret = {client_secret}\nscope = drive\n{MARKER} = true\n")
+/// Key marking an account on its own OAuth client; accounts without it follow the global key from Settings.
+pub const OWN_CLIENT: &str = "gdrive_sync_own_client";
+
+/// The OAuth client of an account. Empty id/secret = none set, i.e. rclone's built-in client (an adopted remote).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Client {
+    pub id: String,
+    pub secret: String,
+    pub own: bool,
+}
+
+pub fn account_client(text: &str, name: &str) -> Option<Client> {
+    sections(text).iter().find(|s| s.0 == name).map(|s| Client {
+        id: get(s, "client_id").unwrap_or_default().to_string(),
+        secret: get(s, "client_secret").unwrap_or_default().to_string(),
+        own: get(s, OWN_CLIENT) == Some("true"),
+    })
+}
+
+/// An account that follows the global key but was logged in with another client (an older global key): it keeps
+/// working on its old token until re-logged.
+pub fn is_stale(c: &Client, global: Option<&(String, String)>) -> bool {
+    !c.own && global.is_some_and(|(id, _)| *id != c.id)
+}
+
+pub fn new_section(name: &str, c: &Client) -> String {
+    let own = if c.own { format!("{OWN_CLIENT} = true\n") } else { String::new() };
+    format!("[{name}]\ntype = drive\nclient_id = {}\nclient_secret = {}\nscope = drive\n{MARKER} = true\n{own}", c.id, c.secret)
+}
+
+/// `text` with `keys` set in section `name`, or None when there is no such section. An empty or missing value removes
+/// the key. Every occurrence is dropped from every `[name]` block (rclone merges duplicate sections, last key wins),
+/// and the new lines go after the last key line of the last block; comments stay where they are.
+pub fn rewrite_section(text: &str, name: &str, keys: &[(&str, Option<&str>)]) -> Option<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_target = false;
+    let mut insert_at = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(h) = t.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            in_target = h == name;
+            out.push(line.to_string());
+            if in_target {
+                insert_at = Some(out.len());
+            }
+            continue;
+        }
+        if in_target && !t.starts_with('#') && !t.starts_with(';') {
+            if let Some((k, _)) = t.split_once('=') {
+                if keys.iter().any(|(key, _)| *key == k.trim()) {
+                    continue;
+                }
+                out.push(line.to_string());
+                insert_at = Some(out.len());
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    let at = insert_at?;
+    let new = keys.iter().filter_map(|(k, v)| v.filter(|v| !v.is_empty()).map(|v| format!("{k} = {v}")));
+    out.splice(at..at, new);
+    Some(out.join("\n") + "\n")
 }
 
 pub fn append_section_to(path: &Path, section: &str) -> io::Result<()> {
@@ -170,6 +231,48 @@ pub fn append_section(section: &str) -> io::Result<()> {
     append_section_to(&path, section)
 }
 
+/// Replaces `path` with `text` atomically, readable only by the user: a crash mid-write never truncates the file that
+/// holds every account's token. A symlink is written through to its target (as rclone does), not replaced.
+pub fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    let path = match std::fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e),
+    };
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{file}.gdrive-sync-{}.tmp", std::process::id()));
+    let written = (|| -> io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        // A temp file left by a crash keeps its old mode unless tightened.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Puts account `name` on client `c`: written straight into the file (never via `rclone config update`, whose
+/// arguments `ps` would show), an empty id/secret removing the key and `own` setting or removing the marker.
+pub fn set_client_in(path: &Path, name: &str, c: &Client) -> Result<(), String> {
+    let text = read_raw(path).map_err(|e| format!("nie można odczytać {}: {e}", path.display()))?;
+    if is_encrypted(&text) {
+        return Err("zaszyfrowany plik rclone.conf nie jest obsługiwany przez tę aplikację".into());
+    }
+    let keys = [("client_id", Some(c.id.as_str())), ("client_secret", Some(c.secret.as_str())), (OWN_CLIENT, c.own.then_some("true"))];
+    let new = rewrite_section(&text, name, &keys).ok_or_else(|| format!("brak konta [{name}] w rclone.conf"))?;
+    write_private(path, &new).map_err(|e| format!("nie można zapisać {}: {e}", path.display()))
+}
+
+pub fn set_client(name: &str, c: &Client) -> Result<(), String> {
+    set_client_in(&conf_path_checked()?, name, c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,7 +292,7 @@ mod tests {
     fn only_marked_remotes_with_safe_names_are_managed() {
         let text = "[mine]\ntype = drive\n\n[ok]\ntype = drive\ngdrive_sync = true\n\n[my drive]\ntype = drive\ngdrive_sync = true\n\n[alias]\ntype = alias\ngdrive_sync = true\n";
         assert_eq!(managed_remotes(text), vec!["ok"]);
-        assert_eq!(managed_remotes(&new_section("n", "i", "s")), vec!["n"]);
+        assert_eq!(managed_remotes(&new_section("n", &client("i", "s", false))), vec!["n"]);
     }
 
     #[test]
@@ -224,7 +327,7 @@ mod tests {
         let p = d.path().join("rclone.conf");
         std::fs::write(&p, "[old]\ntype = drive").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-        append_section_to(&p, &new_section("new", "i", "s")).unwrap();
+        append_section_to(&p, &new_section("new", &client("i", "s", false))).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(exists(&text, "old"));
         assert_eq!(managed_remotes(&text), vec!["new"]);
@@ -238,7 +341,7 @@ mod tests {
         let orig = "# Encrypted rclone configuration File\n\nRCLONE_ENCRYPT_V0:\nYWJjZGVm\n";
         std::fs::write(&p, orig).unwrap();
         assert!(is_encrypted(orig));
-        let err = append_section_to(&p, &new_section("new", "i", "s")).unwrap_err();
+        let err = append_section_to(&p, &new_section("new", &client("i", "s", false))).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), orig);
     }
@@ -266,5 +369,79 @@ mod tests {
         std::fs::write(&p, b"# \xff comment\n[ok]\ntype = drive\ngdrive_sync = true\n").unwrap();
         let text = read_raw(&p).unwrap();
         assert_eq!(managed_remotes(&text), vec!["ok"]);
+    }
+
+    fn client(id: &str, secret: &str, own: bool) -> Client {
+        Client { id: id.into(), secret: secret.into(), own }
+    }
+
+    #[test]
+    fn account_client_reads_key_and_own_marker() {
+        let text = "[a]\ntype = drive\nclient_id = id1\nclient_secret = s1\ngdrive_sync = true\n\n[b]\ntype = drive\ngdrive_sync = true\ngdrive_sync_own_client = true\nclient_id = id2\nclient_secret = s2\n\n[c]\ntype = drive\n";
+        assert_eq!(account_client(text, "a"), Some(client("id1", "s1", false)));
+        assert_eq!(account_client(text, "b"), Some(client("id2", "s2", true)));
+        assert_eq!(account_client(text, "c"), Some(client("", "", false))); // rclone's built-in client
+        assert_eq!(account_client(text, "nope"), None);
+    }
+
+    #[test]
+    fn stale_only_for_global_accounts_on_another_key() {
+        let g = ("new".to_string(), "s".to_string());
+        assert!(is_stale(&client("old", "s", false), Some(&g)));
+        assert!(is_stale(&client("", "", false), Some(&g)));
+        assert!(!is_stale(&client("new", "other-secret", false), Some(&g)));
+        assert!(!is_stale(&client("old", "s", true), Some(&g)));
+        assert!(!is_stale(&client("old", "s", false), None));
+    }
+
+    #[test]
+    fn new_section_writes_own_marker_only_for_own_key() {
+        let global = new_section("g", &client("i", "s", false));
+        let own = new_section("o", &client("i", "s", true));
+        assert_eq!(account_client(&global, "g"), Some(client("i", "s", false)));
+        assert_eq!(account_client(&own, "o"), Some(client("i", "s", true)));
+        assert_eq!(managed_remotes(&format!("{global}\n{own}")), vec!["g", "o"]);
+    }
+
+    #[test]
+    fn rewrite_section_replaces_keys_in_every_duplicate_block() {
+        let text = "[acc]\ntype = drive\nclient_id = old\n# client_id = commented\ntoken = t\n\n[other]\nclient_id = keep\n\n[acc]\nclient_secret = olds\ngdrive_sync_own_client = true\n\n";
+        let out = rewrite_section(text, "acc", &[("client_id", Some("new")), ("client_secret", Some("news")), (OWN_CLIENT, None)]).unwrap();
+        assert_eq!(account_client(&out, "acc"), Some(client("new", "news", false)));
+        assert_eq!(account_client(&out, "other").unwrap().id, "keep");
+        assert!(has_token(&out, "acc"));
+        assert!(out.contains("# client_id = commented"), "comments stay: {out}");
+        assert_eq!(out.matches("client_id").count(), 3, "new, the comment and [other]: {out}");
+        assert!(rewrite_section(text, "nope", &[("client_id", Some("x"))]).is_none());
+        // An empty value removes the key: an adopted account goes back to rclone's built-in client.
+        let back = rewrite_section(&out, "acc", &[("client_id", Some("")), ("client_secret", Some(""))]).unwrap();
+        assert_eq!(account_client(&back, "acc"), Some(client("", "", false)));
+    }
+
+    #[test]
+    fn set_client_rewrites_atomically_through_a_symlink() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real.conf");
+        let link = d.path().join("rclone.conf");
+        std::fs::write(&real, new_section("acc", &client("old", "olds", false))).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        set_client_in(&link, "acc", &client("new", "news", true)).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays a link");
+        let text = std::fs::read_to_string(&real).unwrap();
+        assert_eq!(account_client(&text, "acc"), Some(client("new", "news", true)));
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2, "no temp file left behind");
+        assert!(set_client_in(&link, "nope", &client("x", "y", false)).is_err());
+    }
+
+    #[test]
+    fn set_client_refuses_an_encrypted_config() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("rclone.conf");
+        let orig = "RCLONE_ENCRYPT_V0:\nYWJj\n";
+        std::fs::write(&p, orig).unwrap();
+        assert!(set_client_in(&p, "acc", &client("i", "s", false)).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), orig);
     }
 }
