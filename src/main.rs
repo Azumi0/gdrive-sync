@@ -272,7 +272,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let on_url = move |url: String| {
                         let _ = w2.upgrade_in_event_loop(move |ui| ui.global::<AppState>().set_add_url(url.into()));
                     };
-                    actions::add_account(&name, (!locked).then_some((id, secret)), on_url, &cancel)
+                    actions::add_account(&name, if locked { actions::Login::Again(None) } else { actions::Login::New(conf::Client { id, secret, own: false }) }, on_url, &cancel)
                 };
                 let was_cancelled = cancel.load(Ordering::SeqCst);
                 let _ = wake.send(());

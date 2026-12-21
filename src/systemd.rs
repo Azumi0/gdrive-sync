@@ -291,6 +291,16 @@ pub fn restart_unless_running(account: &str) -> Result<bool, String> {
     systemctl(&["restart", &unit(account)]).map(|_| true)
 }
 
+/// After the OAuth client changed: a running mount holds the old client and could not refresh the new token, so it is
+/// restarted whatever its state (and re-enabled, like after any login).
+pub fn restart(account: &str) -> Result<(), String> {
+    require_valid_name(account)?;
+    install_template()?;
+    systemctl(&["enable", &unit(account)])?;
+    let _ = systemctl(&["reset-failed", &unit(account)]);
+    systemctl(&["restart", &unit(account)]).map(|_| ())
+}
+
 /// The unit settings that can move rclone's cache: its command line and its environment.
 pub fn cache_settings(account: &str) -> Result<String, String> {
     require_valid_name(account)?;

@@ -3,8 +3,9 @@
 //! One test function: it changes PATH, HOME, XDG_CONFIG_HOME and RCLONE_CONFIG for the whole process.
 //! Its blocks run in order and share state (rclone.conf, the FAKE_* variables): each block sets what it relies on.
 
-use gdrive_sync::actions::{self, AddOutcome, Pending};
-use gdrive_sync::{conf, systemd};
+use gdrive_sync::actions::{self, AddOutcome, Login, Pending};
+use gdrive_sync::conf::Client;
+use gdrive_sync::{conf, settings, systemd};
 use std::os::unix::fs::PermissionsExt;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
@@ -23,8 +24,10 @@ if [ "$1" = config ] && [ "$2" = delete ]; then
 fi
 printf 'Use web browser?\ny/n> '
 read -t 5 answer || exit 3
+[ -n "$FAKE_SEEN" ] && grep '^client_id' "$RCLONE_CONFIG" > "$FAKE_SEEN"
 case "$FAKE_MODE" in
-  ok) printf '[acc]\ntype = drive\ngdrive_sync = true\ntoken = {"a":1}\n' > "$RCLONE_CONFIG" ;;
+  ok) printf 'token = {"a":1}\n' >> "$RCLONE_CONFIG" ;;
+  hang) exec sleep 30 ;;
   *) echo "Failed to configure token: access_denied" >&2; exit 1 ;;
 esac
 "#;
@@ -79,6 +82,10 @@ fn install(dir: &Path, name: &str, script: &str) {
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+fn client(id: &str, own: bool) -> Client {
+    Client { id: id.into(), secret: format!("{id}-secret"), own }
+}
+
 #[test]
 fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     let d = tempfile::tempdir().unwrap();
@@ -106,46 +113,88 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
         std::env::set_var("FAKE_FAIL_CMD", "");
         std::env::set_var("FAKE_SUB", "x");
     }
-    let run = |active: &str, login: &str, creds: Option<(String, String)>| {
+    let run = |active: &str, mode: &str, login: Login| {
         unsafe {
             std::env::set_var("FAKE_ACTIVE", active);
-            std::env::set_var("FAKE_MODE", login);
+            std::env::set_var("FAKE_MODE", mode);
         }
         let _ = std::fs::remove_file(&log);
-        let r = actions::add_account("acc", creds, |_| {}, &AtomicBool::new(false));
+        let r = actions::add_account("acc", login, |_| {}, &AtomicBool::new(false));
         (r, std::fs::read_to_string(&log).unwrap_or_default())
     };
 
     // New account: started with enable --now, never reported as running on a previous login.
     std::fs::write(&conf_file, "").unwrap();
-    let (r, calls) = run("inactive", "ok", Some(("id".into(), "secret".into())));
+    let (r, calls) = run("inactive", "ok", Login::New(client("id", false)));
     assert_eq!(r, Ok(AddOutcome::Ready), "{calls}");
     assert!(calls.contains("--user enable --now rclone-gdrive@acc.service"), "{calls}");
     assert!(calls.contains("daemon-reload"), "the template is installed first: {calls}");
     assert!(d.path().join("config/systemd/user/rclone-gdrive@.service").exists());
 
     // Re-login of a running mount: left alone, and the caller is told so (it shows the warning).
-    let (r, calls) = run("active", "ok", None);
+    let (r, calls) = run("active", "ok", Login::Again(None));
     assert_eq!(r, Ok(AddOutcome::KeptRunning), "{calls}");
     assert!(!calls.contains("restart"), "a running mount must not be restarted: {calls}");
 
     // Re-login of a failed or stopped mount: restarted, so there is nothing to warn about.
     for state in ["failed", "inactive", "activating"] {
-        let (r, calls) = run(state, "ok", None);
+        let (r, calls) = run(state, "ok", Login::Again(None));
         assert_eq!(r, Ok(AddOutcome::Ready), "{state}: {calls}");
         assert!(calls.contains("--user reset-failed rclone-gdrive@acc.service"), "{state}: {calls}");
         assert!(calls.contains("--user restart rclone-gdrive@acc.service"), "{state}: {calls}");
     }
 
+    // The first account's key became the global key.
+    assert_eq!(settings::load(), Some(("id".into(), "id-secret".into())));
+
+    // Switching to another key: written before rclone runs (rclone takes it from rclone.conf), then the mount is
+    // restarted although it runs, since it holds the old client and could not refresh the new token.
+    let seen = d.path().join("seen");
+    unsafe { std::env::set_var("FAKE_SEEN", &seen) };
+    let (r, calls) = run("active", "ok", Login::Again(Some(client("new", true))));
+    assert_eq!(r, Ok(AddOutcome::Ready), "{calls}");
+    assert!(calls.contains("--user restart rclone-gdrive@acc.service"), "{calls}");
+    assert_eq!(std::fs::read_to_string(&seen).unwrap().trim(), "client_id = new");
+    assert_eq!(conf::account_client(&conf::read(), "acc"), Some(client("new", true)));
+
+    // The same key again is a plain re-login: a running mount is left alone.
+    let (r, calls) = run("active", "ok", Login::Again(Some(client("new", true))));
+    assert_eq!(r, Ok(AddOutcome::KeptRunning), "{calls}");
+    assert!(!calls.contains("restart"), "{calls}");
+
+    // A failed or cancelled switch puts the previous key and marker back and restarts nothing.
+    let (r, calls) = run("active", "fail", Login::Again(Some(client("id", false))));
+    assert!(r.unwrap_err().contains("access_denied"));
+    assert!(!calls.contains("restart"), "{calls}");
+    assert_eq!(std::fs::read_to_string(&seen).unwrap().trim(), "client_id = id", "rclone was given the new key");
+    assert_eq!(conf::account_client(&conf::read(), "acc"), Some(client("new", true)));
+    unsafe { std::env::set_var("FAKE_MODE", "hang") };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        c.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let r = actions::add_account("acc", Login::Again(Some(client("id", false))), |_| {}, &cancel);
+    assert_eq!(r.unwrap_err(), "anulowano");
+    assert_eq!(conf::account_client(&conf::read(), "acc"), Some(client("new", true)));
+    unsafe { std::env::remove_var("FAKE_SEEN") };
+
+    // A later new account never replaces the global key.
+    std::fs::write(&conf_file, "").unwrap();
+    let (r, calls) = run("inactive", "ok", Login::New(client("other", false)));
+    assert_eq!(r, Ok(AddOutcome::Ready), "{calls}");
+    assert_eq!(settings::load(), Some(("id".into(), "id-secret".into())));
+
     // Failed re-login: systemd is only read (its environment), nothing is started or restarted.
-    let (r, calls) = run("failed", "fail", None);
+    let (r, calls) = run("failed", "fail", Login::Again(None));
     assert!(r.unwrap_err().contains("access_denied"));
     assert_eq!(calls.trim(), "--user show-environment", "a failed login must not restart anything");
 
     // New account where login succeeds but `enable --now` fails: reported as ServiceError (account is saved).
     std::fs::write(&conf_file, "").unwrap();
     unsafe { std::env::set_var("FAKE_FAIL_CMD", "enable") };
-    let (r, _) = run("inactive", "ok", Some(("id".into(), "secret".into())));
+    let (r, _) = run("inactive", "ok", Login::New(client("id", false)));
     assert!(matches!(r, Ok(AddOutcome::ServiceError { created: true, .. })), "{r:?}");
 
     // Removing a stopped imported account when the unit template is missing still succeeds (`README.md` workflow).
@@ -161,7 +210,7 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     // since the service would read another file and fail forever.
     std::fs::write(&conf_file, "").unwrap();
     unsafe { std::env::set_var("FAKE_SERVICE_RCLONE_CONFIG", "") };
-    let (r, calls) = run("inactive", "ok", Some(("id".into(), "secret".into())));
+    let (r, calls) = run("inactive", "ok", Login::New(client("id", false)));
     assert!(r.as_ref().is_err_and(|e| e.contains("import-environment")), "{r:?}");
     assert_eq!(calls.trim(), "--user show-environment", "only the environment is read: {calls}");
     assert_eq!(std::fs::read_to_string(&conf_file).unwrap(), "");
@@ -170,7 +219,7 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     // systemd searches another unit directory (it fixed its path at startup): refused before rclone.conf is touched,
     // since the template would be installed where systemd never finds it.
     unsafe { std::env::set_var("FAKE_UNIT_PATH", "/elsewhere/systemd/user") };
-    let (r, calls) = run("inactive", "ok", Some(("id".into(), "secret".into())));
+    let (r, calls) = run("inactive", "ok", Login::New(client("id", false)));
     assert!(r.as_ref().is_err_and(|e| e.contains("nie szuka usług")), "{r:?}");
     assert!(!calls.contains("enable") && !calls.contains("daemon-reload"), "{calls}");
     assert_eq!(std::fs::read_to_string(&conf_file).unwrap(), "");
@@ -183,21 +232,21 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
         std::env::set_var("GDRIVE_SYNC_RCLONE", &missing_bin);
         std::env::set_var("FAKE_FAIL_CMD", "");
     }
-    let r = actions::add_account("acc", Some(("id".into(), "secret".into())), |_| {}, &AtomicBool::new(false));
+    let r = actions::add_account("acc", Login::New(client("id", false)), |_| {}, &AtomicBool::new(false));
     assert!(r.is_err(), "{r:?}");
     assert!(!conf::exists(&conf::read(), "acc"), "missing rclone must not leave a half-made section behind");
     unsafe {
         std::env::set_var("GDRIVE_SYNC_RCLONE", &fake_rclone);
         std::env::set_var("GDRIVE_SYNC_FUSERMOUNT3", &missing_bin);
     }
-    let r = actions::add_account("acc", Some(("id".into(), "secret".into())), |_| {}, &AtomicBool::new(false));
+    let r = actions::add_account("acc", Login::New(client("id", false)), |_| {}, &AtomicBool::new(false));
     assert!(r.as_ref().is_err_and(|e| e.contains("no_such_bin")), "{r:?}");
     assert!(!conf::exists(&conf::read(), "acc"), "missing fusermount3 must not leave a half-made section behind");
     unsafe { std::env::set_var("GDRIVE_SYNC_FUSERMOUNT3", &fake_fusermount3) };
 
     // New-account OAuth failure rolls back the appended section via `rclone config delete`.
     std::fs::write(&conf_file, "").unwrap();
-    let (r, _) = run("inactive", "fail", Some(("id".into(), "secret".into())));
+    let (r, _) = run("inactive", "fail", Login::New(client("id", false)));
     assert!(r.as_ref().is_err_and(|e| e.contains("access_denied")), "{r:?}");
     assert!(!conf::exists(&conf::read(), "acc"), "failed new-account OAuth must roll back [acc]");
 
@@ -222,13 +271,13 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
         std::env::remove_var("RCLONE_CONFIG");
         std::env::set_var("FAKE_SERVICE_XDG_CONFIG_HOME", d.path().join("other_config"));
     }
-    let (r, _) = run("inactive", "ok", Some(("id".into(), "secret".into())));
+    let (r, _) = run("inactive", "ok", Login::New(client("id", false)));
     let err = r.unwrap_err();
     assert!(!err.contains("import-environment"), "XDG mismatch should not suggest RCLONE_CONFIG import: {err}");
     unsafe {
         std::env::set_var("FAKE_SERVICE_XDG_CONFIG_HOME", "$'/weird\\npath'");
     }
-    let (r, _) = run("inactive", "ok", Some(("id".into(), "secret".into())));
+    let (r, _) = run("inactive", "ok", Login::New(client("id", false)));
     assert!(r.as_ref().is_err_and(|e| e.contains("XDG_CONFIG_HOME")), "{r:?}");
     unsafe {
         std::env::remove_var("FAKE_SERVICE_XDG_CONFIG_HOME");

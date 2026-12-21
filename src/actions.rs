@@ -3,7 +3,7 @@
 
 use crate::collect::{Health, health};
 use crate::rc::{self, Kind};
-use crate::{conf, login, systemd};
+use crate::{conf, login, settings, systemd};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 /// Outcome of `add_account` once OAuth login has succeeded.
 #[derive(Debug, PartialEq)]
 pub enum AddOutcome {
-    /// Account added and started, or re-logged in and restarted.
+    /// Account added and started, re-logged in and restarted, or switched to another key and restarted.
     Ready,
     /// Re-logged in while the mount was running; mount keeps the previous login until restarted/refreshed.
     KeptRunning,
@@ -83,59 +83,101 @@ fn check_service_sees_same_conf() -> Result<(), String> {
     Ok(())
 }
 
-/// Add a new account (`creds` = Some) or log an existing one in again (None).
+/// What the add / re-login form asks for.
+#[derive(Debug)]
+pub enum Login {
+    /// A new account on this OAuth client.
+    New(conf::Client),
+    /// A re-login. Some = the client the account should be on; when it differs from the current one, the account is switched.
+    Again(Option<conf::Client>),
+}
+
 pub fn add_account(
     name: &str,
-    creds: Option<(String, String)>,
+    login: Login,
     on_url: impl Fn(String) + Send + 'static,
     cancel: &AtomicBool,
 ) -> Result<AddOutcome, String> {
     if !conf::valid_name(name) {
         return Err("nieprawidłowa nazwa konta".into());
     }
-    if let Some((id, secret)) = &creds {
-        if !(conf::valid_cred(id) && conf::valid_cred(secret)) {
+    if let Login::New(c) | Login::Again(Some(c)) = &login {
+        if !(conf::valid_cred(&c.id) && conf::valid_cred(&c.secret)) {
             return Err("nieprawidłowy Client ID lub Client secret".into());
         }
     }
     check_service_sees_same_conf()?;
-    let created = creds.is_some();
-    if let Some((id, secret)) = creds {
-        // Checked here, not only in the form: the rollback below deletes the remote, which must never be the user's own.
-        if conf::exists(&conf::read_checked()?, name) {
-            return Err("konto o takiej nazwie już istnieje w rclone".into());
+    match login {
+        Login::New(c) => new_account(name, &c, on_url, cancel),
+        Login::Again(Some(c)) => {
+            let current = conf::account_client(&conf::read_checked()?, name).ok_or_else(|| format!("brak konta [{name}] w rclone.conf"))?;
+            if current == c { relogin(name, on_url, cancel) } else { switch_client(name, &current, &c, on_url, cancel) }
         }
-        // Check required service binaries before mutating systemd or rclone.conf so a missing binary never leaves a broken section behind.
-        check_service_binaries()?;
-        systemd::install_template()?;
-        conf::append_section(&conf::new_section(name, &conf::Client { id, secret, own: false })).map_err(|e| format!("nie można zapisać rclone.conf: {e}"))?;
+        Login::Again(None) => relogin(name, on_url, cancel),
     }
+}
+
+fn new_account(name: &str, c: &conf::Client, on_url: impl Fn(String) + Send + 'static, cancel: &AtomicBool) -> Result<AddOutcome, String> {
+    // Checked here, not only in the form: the rollback below deletes the remote, which must never be the user's own.
+    if conf::exists(&conf::read_checked()?, name) {
+        return Err("konto o takiej nazwie już istnieje w rclone".into());
+    }
+    // Check required service binaries before mutating systemd or rclone.conf so a missing binary never leaves a broken section behind.
+    check_service_binaries()?;
+    systemd::install_template()?;
+    conf::append_section(&conf::new_section(name, c)).map_err(|e| format!("nie można zapisać rclone.conf: {e}"))?;
     if let Err(mut e) = login::authorize(name, on_url, cancel) {
-        if created {
-            // Roll back the half-made account so the name can be used again.
-            match Command::new(systemd::rclone_bin()).args(["config", "delete", name]).output() {
-                Ok(out) if out.status.success() => {}
-                Ok(out) => {
-                    e.push_str(&format!(" (uwaga: nie udało się wycofać wpisu [{name}] z rclone.conf: {})", cmd_err(&out)));
-                }
-                Err(del_err) => {
-                    e.push_str(&format!(" (uwaga: nie udało się wycofać wpisu [{name}] z rclone.conf: {del_err})"));
-                }
+        // Roll back the half-made account so the name can be used again.
+        match Command::new(systemd::rclone_bin()).args(["config", "delete", name]).output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                e.push_str(&format!(" (uwaga: nie udało się wycofać wpisu [{name}] z rclone.conf: {})", cmd_err(&out)));
+            }
+            Err(del_err) => {
+                e.push_str(&format!(" (uwaga: nie udało się wycofać wpisu [{name}] z rclone.conf: {del_err})"));
             }
         }
         return Err(e);
     }
-    if created {
-        match systemd::start(name) {
-            Ok(()) => Ok(AddOutcome::Ready),
-            Err(error) => Ok(AddOutcome::ServiceError { created: true, error }),
+    if !c.own && settings::load().is_none() {
+        // The first account's key becomes the global one. Best effort: the account works either way, and Settings prefill from it.
+        let _ = settings::save(&c.id, &c.secret);
+    }
+    match systemd::start(name) {
+        Ok(()) => Ok(AddOutcome::Ready),
+        Err(error) => Ok(AddOutcome::ServiceError { created: true, error }),
+    }
+}
+
+fn relogin(name: &str, on_url: impl Fn(String) + Send + 'static, cancel: &AtomicBool) -> Result<AddOutcome, String> {
+    login::authorize(name, on_url, cancel)?;
+    match systemd::restart_unless_running(name) {
+        Ok(true) => Ok(AddOutcome::Ready),
+        Ok(false) => Ok(AddOutcome::KeptRunning),
+        Err(error) => Ok(AddOutcome::ServiceError { created: false, error }),
+    }
+}
+
+/// The refresh token belongs to the OAuth client, so a new client needs a new login, and the mount a restart (it holds
+/// the old client). A failed or cancelled login leaves rclone's old token in place, so putting the old client back
+/// keeps the account working as before.
+fn switch_client(
+    name: &str,
+    old: &conf::Client,
+    new: &conf::Client,
+    on_url: impl Fn(String) + Send + 'static,
+    cancel: &AtomicBool,
+) -> Result<AddOutcome, String> {
+    conf::set_client(name, new)?;
+    if let Err(mut e) = login::authorize(name, on_url, cancel) {
+        if let Err(re) = conf::set_client(name, old) {
+            e.push_str(&format!(" (uwaga: nie udało się przywrócić poprzedniego klucza w [{name}]: {re})"));
         }
-    } else {
-        match systemd::restart_unless_running(name) {
-            Ok(true) => Ok(AddOutcome::Ready),
-            Ok(false) => Ok(AddOutcome::KeptRunning),
-            Err(error) => Ok(AddOutcome::ServiceError { created: false, error }),
-        }
+        return Err(e);
+    }
+    match systemd::restart(name) {
+        Ok(()) => Ok(AddOutcome::Ready),
+        Err(error) => Ok(AddOutcome::ServiceError { created: false, error }),
     }
 }
 
@@ -729,7 +771,7 @@ mod tests {
     #[test]
     fn add_account_rejects_bad_name_before_touching_anything() {
         let cancel = AtomicBool::new(false);
-        assert!(add_account("../bad", None, |_| {}, &cancel).is_err());
-        assert!(add_account("ok", Some(("bad id".into(), "sec".into())), |_| {}, &cancel).is_err());
+        assert!(add_account("../bad", Login::Again(None), |_| {}, &cancel).is_err());
+        assert!(add_account("ok", Login::New(conf::Client { id: "bad id".into(), secret: "sec".into(), own: false }), |_| {}, &cancel).is_err());
     }
 }
