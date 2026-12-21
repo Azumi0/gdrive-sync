@@ -37,6 +37,11 @@ pub fn save_to(p: &Path, id: &str, secret: &str) -> Result<(), String> {
         .map_err(|e| format!("nie można zapisać {}: {e}", p.display()))
 }
 
+/// Where a key switch in progress keeps the account's previous key (see `actions::recover_switches`).
+pub fn switch_record(name: &str) -> Option<PathBuf> {
+    Some(path()?.with_file_name(format!("switch-{name}")))
+}
+
 pub fn load() -> Option<(String, String)> {
     load_from(&path()?)
 }

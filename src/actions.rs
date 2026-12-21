@@ -194,6 +194,60 @@ fn refresh_token(text: &str, name: &str) -> Option<String> {
     v["refresh_token"].as_str().filter(|r| !r.is_empty()).map(str::to_string)
 }
 
+/// Whether the new client's login landed although `authorize` failed (a cancel after rclone stored the token). Only that
+/// brings a new refresh token: a running mount's hourly refresh keeps it, and the old key would not match it.
+fn landed(text: &str, name: &str, old_refresh: Option<&str>) -> bool {
+    refresh_token(text, name).is_some_and(|r| Some(r.as_str()) != old_refresh)
+}
+
+fn switch_record_text(old: &conf::Client, old_refresh: Option<&str>) -> String {
+    format!(
+        "pid = {}\nclient_id = {}\nclient_secret = {}\nown = {}\nrefresh_token = {}\n",
+        std::process::id(),
+        old.id,
+        old.secret,
+        old.own,
+        old_refresh.unwrap_or_default()
+    )
+}
+
+/// Settles key switches an app killed mid-login left behind (new key written, previous key in the record), as a cancel
+/// would: the previous key comes back unless the new key's login landed, which restarts the mount instead. Returns what
+/// could not be settled; those records stay for the next start.
+pub fn recover_switches() -> Vec<String> {
+    let Some(dir) = settings::path().and_then(|p| p.parent().map(Path::to_path_buf)) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut errors = Vec::new();
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        let Some(name) = file.to_str().and_then(|f| f.strip_prefix("switch-")).filter(|n| conf::valid_name(n)) else { continue };
+        if let Err(e) = recover_switch(name, &entry.path()) {
+            errors.push(format!("[{name}]: {e}"));
+        }
+    }
+    errors
+}
+
+fn recover_switch(name: &str, record: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(record).map_err(|e| format!("nie można odczytać {}: {e}", record.display()))?;
+    let get = |key: &str| text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string()));
+    // shortcut: a reused pid of a live unrelated process defers recovery until that process ends; a lock file would be exact.
+    if get("pid").is_some_and(|pid| pid != std::process::id().to_string() && Path::new(&format!("/proc/{pid}")).exists()) {
+        return Ok(()); // another window is still in that login
+    }
+    let conf_text = conf::read_checked()?;
+    if conf::exists(&conf_text, name) {
+        let refresh = get("refresh_token").filter(|r| !r.is_empty());
+        if landed(&conf_text, name, refresh.as_deref()) {
+            systemd::restart(name)?;
+        } else {
+            let old = conf::Client { id: get("client_id").unwrap_or_default(), secret: get("client_secret").unwrap_or_default(), own: get("own").as_deref() == Some("true") };
+            conf::set_client(name, &old)?;
+        }
+    }
+    std::fs::remove_file(record).map_err(|e| format!("nie można usunąć {}: {e}", record.display()))
+}
+
 /// Starts the note a failed key switch adds when the old key could not be put back; the GUI shows it even after a cancel.
 pub const RESTORE_FAILED: &str = " (uwaga: nie udało się przywrócić poprzedniego klucza";
 
@@ -208,18 +262,28 @@ fn switch_client(
     cancel: &AtomicBool,
 ) -> Result<AddOutcome, String> {
     let old_refresh = refresh_token(&conf::read_checked()?, name);
-    conf::set_client(name, new)?;
+    // Kept until the switch is settled, so an app killed meanwhile settles it at its next start.
+    let record = settings::switch_record(name).ok_or("brak zmiennej HOME: nie można ustalić położenia ustawień")?;
+    conf::write_private(&record, &switch_record_text(old, old_refresh.as_deref()))
+        .map_err(|e| format!("nie można zapisać {}: {e}", record.display()))?;
+    let settled = || {
+        let _ = std::fs::remove_file(&record);
+    };
+    if let Err(e) = conf::set_client(name, new) {
+        settled();
+        return Err(e);
+    }
     if let Err(mut e) = login::authorize(name, on_url, cancel) {
-        // A cancel can land after rclone stored the new client's token; only that brings a new refresh token (a running
-        // mount's hourly refresh keeps it), and the old key would not match it.
-        let landed = conf::read_checked().is_ok_and(|t| refresh_token(&t, name).is_some_and(|r| Some(r) != old_refresh));
-        if !landed {
-            if let Err(re) = conf::set_client(name, old) {
-                e.push_str(&format!("{RESTORE_FAILED} w [{name}]: {re})"));
+        if !conf::read_checked().is_ok_and(|t| landed(&t, name, old_refresh.as_deref())) {
+            match conf::set_client(name, old) {
+                Ok(()) => settled(),
+                // The record stays: the next start tries again.
+                Err(re) => e.push_str(&format!("{RESTORE_FAILED} w [{name}]: {re})")),
             }
             return Err(e);
         }
     }
+    settled();
     match systemd::restart(name) {
         Ok(()) => Ok(AddOutcome::Ready),
         Err(error) => Ok(AddOutcome::ServiceError { created: false, error }),

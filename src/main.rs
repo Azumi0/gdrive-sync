@@ -589,6 +589,14 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    let unsettled = actions::recover_switches();
+    if !unsettled.is_empty() {
+        show_message(
+            &ui.as_weak(),
+            "Nie udało się dokończyć zmiany klucza OAuth",
+            format!("Aplikacja została zamknięta w trakcie zmiany klucza i nie mogła jej teraz dokończyć. Spróbuje ponownie przy następnym uruchomieniu.\n\n{}", unsettled.join("\n")),
+        );
+    }
     let result = ui.run();
     // Closing the window mid-login must not leave rclone holding the OAuth port (53682) or a token-less account behind:
     // the login thread kills its child and rolls back when it sees `cancel`. A stop/start/remove already running is

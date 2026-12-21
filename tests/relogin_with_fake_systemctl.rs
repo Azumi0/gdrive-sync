@@ -167,6 +167,7 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     assert!(calls.contains("--user restart rclone-gdrive@acc.service"), "{calls}");
     assert_eq!(std::fs::read_to_string(&seen).unwrap().trim(), "client_id = new");
     assert_eq!(conf::account_client(&conf::read(), "acc"), Some(client("new", true)));
+    assert!(!settings::switch_record("acc").unwrap().exists(), "a settled switch leaves no record");
 
     // The same key again is a plain re-login: a running mount is left alone.
     let (r, calls) = run("active", "ok", Login::Again(Some(client("new", true))));
@@ -234,6 +235,37 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     let (r, _) = run("active", "corrupt", Login::Again(Some(client("new", true))));
     assert!(r.as_ref().is_err_and(|e| e.contains(actions::RESTORE_FAILED)), "{r:?}");
     unsafe { std::env::remove_var("FAKE_SEEN") };
+    // Its record of the previous key stays, private, for the next start to settle.
+    let record = settings::switch_record("acc").unwrap();
+    assert_eq!(std::fs::metadata(&record).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(std::fs::read_to_string(&record).unwrap().contains("client_id = id\n"));
+
+    // An app killed mid-switch: the next start settles it like a cancel. Here the new key ("new") is in rclone.conf.
+    let killed = |refresh: &str, pid: &str| {
+        std::fs::write(&record, format!("pid = {pid}\nclient_id = id\nclient_secret = id-secret\nown = false\nrefresh_token = {refresh}\n")).unwrap();
+        let section = conf::new_section("acc", &client("new", true));
+        std::fs::write(&conf_file, format!("{section}token = {{\"access_token\":\"a\",\"refresh_token\":\"r1\"}}\n")).unwrap();
+        let _ = std::fs::remove_file(&log);
+        let errors = actions::recover_switches();
+        (errors, std::fs::read_to_string(&log).unwrap_or_default())
+    };
+    // No new token: the previous key comes back and nothing restarts.
+    let (errors, calls) = killed("r1", "4194305");
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!calls.contains("restart"), "{calls}");
+    assert_eq!(conf::account_client(&conf::read(), "acc"), Some(client("id", false)));
+    assert!(!record.exists());
+    // The new key's token landed: the key stays and the mount restarts onto it.
+    let (errors, calls) = killed("r0", "4194305");
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(calls.contains("--user restart rclone-gdrive@acc.service"), "{calls}");
+    assert_eq!(conf::account_client(&conf::read(), "acc"), Some(client("new", true)));
+    assert!(!record.exists());
+    // Another live process still in that login (pid 1 always runs): left alone.
+    let (errors, calls) = killed("r1", "1");
+    assert!(errors.is_empty() && calls.is_empty(), "{errors:?} {calls}");
+    assert!(record.exists());
+    std::fs::remove_file(&record).unwrap();
 
     // A later new account never replaces the global key.
     std::fs::write(&conf_file, "").unwrap();
