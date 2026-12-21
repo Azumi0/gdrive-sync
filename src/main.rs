@@ -310,7 +310,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             // Switching the key restarts the mount: say so once, and go on at the second click.
             if let Login::Again(Some(c)) = &login {
-                let switches = conf::account_client(&text, &name).is_some_and(|cur| cur != *c);
+                let switches = conf::account_client(&text, &name).is_some_and(|cur| (&cur.id, &cur.secret) != (&c.id, &c.secret));
                 if switches && st.get_add_warning().is_empty() {
                     st.set_add_error("".into());
                     st.set_add_warning(format!("Zmiana klucza OAuth: po zalogowaniu usługa {name} zostanie zrestartowana, a pliki otwarte w ~/GoogleDrive/{name} zostaną zamknięte. Niewysłane pliki wyślą się po restarcie.").into());

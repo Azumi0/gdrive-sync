@@ -164,6 +164,14 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     assert_eq!(r, Ok(AddOutcome::KeptRunning), "{calls}");
     assert!(!calls.contains("restart"), "{calls}");
 
+    // Only the marker changes (same key either way): a plain re-login with the marker written, no restart.
+    for own in [false, true] {
+        let (r, calls) = run("active", "ok", Login::Again(Some(client("new", own))));
+        assert_eq!(r, Ok(AddOutcome::KeptRunning), "{calls}");
+        assert!(!calls.contains("restart"), "{calls}");
+        assert_eq!(conf::account_client(&conf::read(), "acc"), Some(client("new", own)));
+    }
+
     // A failed or cancelled switch puts the previous key and marker back and restarts nothing.
     let (r, calls) = run("active", "fail", Login::Again(Some(client("id", false))));
     assert!(r.unwrap_err().contains("access_denied"));

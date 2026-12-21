@@ -88,7 +88,7 @@ fn check_service_sees_same_conf() -> Result<(), String> {
 pub enum Login {
     /// A new account on this OAuth client.
     New(conf::Client),
-    /// A re-login. Some = the client the account should be on; when it differs from the current one, the account is switched.
+    /// A re-login. Some = the client the account should be on; when its id or secret differs from the current one, the account is switched.
     Again(Option<conf::Client>),
 }
 
@@ -111,7 +111,14 @@ pub fn add_account(
         Login::New(c) => new_account(name, &c, on_url, cancel),
         Login::Again(Some(c)) => {
             let current = conf::account_client(&conf::read_checked()?, name).ok_or_else(|| format!("brak konta [{name}] w rclone.conf"))?;
-            if current == c { relogin(name, on_url, cancel) } else { switch_client(name, &current, &c, on_url, cancel) }
+            if (&current.id, &current.secret) != (&c.id, &c.secret) {
+                return switch_client(name, &current, &c, on_url, cancel);
+            }
+            // Only the marker differs: the token still matches the key, so nothing needs a restart.
+            if current.own != c.own {
+                conf::set_client(name, &c)?;
+            }
+            relogin(name, on_url, cancel)
         }
         Login::Again(None) => relogin(name, on_url, cancel),
     }
