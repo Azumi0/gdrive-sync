@@ -3,7 +3,7 @@
 
 use crate::actions::{self, Pending};
 use crate::rc::{self, Kind, Transfer};
-use crate::{conf, systemd};
+use crate::{conf, settings, systemd};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,16 @@ pub struct Collector {
     cache_pending: HashMap<(String, bool), (Option<usize>, Instant)>,
 }
 
+const STALE_KEY: &str = "Stary klucz OAuth: konto używa poprzedniego klucza globalnego. „Zaloguj ponownie” przełączy je na klucz z Ustawień.";
+
+fn with_stale_note(detail: String, stale: bool) -> String {
+    match (stale, detail.is_empty()) {
+        (false, _) => detail,
+        (true, true) => STALE_KEY.to_string(),
+        (true, false) => format!("{detail} · {STALE_KEY}"),
+    }
+}
+
 impl Collector {
     /// Clears cached logs and cache scans so the next poll reflects recent actions immediately.
     pub fn invalidate_transient(&mut self) {
@@ -83,6 +93,7 @@ impl Collector {
             Ok(i) => (i, String::new()),
             Err(e) => (HashMap::new(), format!("nie można odczytać stanu usług systemd: {e}")),
         };
+        let global = settings::load();
         let accounts = names
             .into_iter()
             .map(|name| {
@@ -114,6 +125,8 @@ impl Collector {
                     Health::Running if !rc_ok => "brak połączenia ze stanem rclone".into(),
                     _ => String::new(),
                 };
+                let stale = conf::account_client(&text, &name).is_some_and(|c| conf::is_stale(&c, global.as_ref()));
+                let detail = with_stale_note(detail, stale);
                 Account { name, health: h, detail, transfers, rc_ok, queued }
             })
             .collect();
@@ -187,6 +200,14 @@ mod tests {
 
     fn info(a: &str, s: &str) -> systemd::UnitInfo {
         systemd::UnitInfo { active: a.into(), sub: s.into(), restarts: 0 }
+    }
+
+    #[test]
+    fn stale_note_joins_other_details() {
+        assert_eq!(with_stale_note("".into(), false), "");
+        assert_eq!(with_stale_note("log".into(), false), "log");
+        assert_eq!(with_stale_note("".into(), true), STALE_KEY);
+        assert_eq!(with_stale_note("log".into(), true), format!("log · {STALE_KEY}"));
     }
 
     #[test]
