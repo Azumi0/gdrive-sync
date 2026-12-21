@@ -26,15 +26,17 @@ esac
 "#;
 
 // Logs every call; `show` reports the unit in $FAKE_ACTIVE, `show-environment` reports this process's HOME,
-// XDG_CONFIG_HOME and RCLONE_CONFIG (or $FAKE_SERVICE_RCLONE_CONFIG when set), and `disable`/`enable` fail
-// when $FAKE_FAIL_CMD matches $2.
+// XDG_CONFIG_HOME and RCLONE_CONFIG (or $FAKE_SERVICE_RCLONE_CONFIG when set), `show -p UnitPath` reports the
+// XDG unit directory (or $FAKE_UNIT_PATH when set), and `disable`/`enable` fail when $FAKE_FAIL_CMD matches $2.
 const FAKE_SYSTEMCTL: &str = r#"#!/bin/bash
 echo "$*" >> "$FAKE_LOG"
 if [ "$2" = "$FAKE_FAIL_CMD" ]; then
   echo "Unit file rclone-gdrive@acc.service does not exist." >&2
   exit 1
 fi
-if [ "$2" = show ]; then
+if [ "$2" = show ] && [ "$4" = UnitPath ]; then
+  echo "${FAKE_UNIT_PATH-$XDG_CONFIG_HOME/systemd/user} /etc/systemd/user"
+elif [ "$2" = show ]; then
   printf 'Id=rclone-gdrive@acc.service\nActiveState=%s\nSubState=x\nNRestarts=0\n' "$FAKE_ACTIVE"
 elif [ "$2" = show-environment ]; then
   printf 'HOME=%s\nXDG_CONFIG_HOME=%s\nRCLONE_CONFIG=%s\n' "$HOME" "$XDG_CONFIG_HOME" "${FAKE_SERVICE_RCLONE_CONFIG-$RCLONE_CONFIG}"
@@ -60,6 +62,10 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
         std::env::set_var("PATH", format!("{}:{orig_path}", d.path().display()));
         std::env::set_var("HOME", d.path());
         std::env::set_var("XDG_CONFIG_HOME", d.path().join("config"));
+        // remove_account cleans the cache and the rc socket: keep it inside the temp dir.
+        std::env::set_var("XDG_CACHE_HOME", d.path().join("cache"));
+        std::env::set_var("XDG_RUNTIME_DIR", d.path().join("run"));
+        std::env::remove_var("RCLONE_CACHE_DIR");
         std::env::set_var("RCLONE_CONFIG", &conf_file);
         std::env::set_var("FAKE_LOG", &log);
         std::env::set_var("FAKE_FAIL_CMD", "");
@@ -124,6 +130,15 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     assert_eq!(calls.trim(), "--user show-environment", "only the environment is read: {calls}");
     assert_eq!(std::fs::read_to_string(&conf_file).unwrap(), "");
     unsafe { std::env::remove_var("FAKE_SERVICE_RCLONE_CONFIG") };
+
+    // systemd searches another unit directory (it fixed its path at startup): refused before rclone.conf is touched,
+    // since the template would be installed where systemd never finds it.
+    unsafe { std::env::set_var("FAKE_UNIT_PATH", "/elsewhere/systemd/user") };
+    let (r, calls) = run("inactive", "ok", Some(("id".into(), "secret".into())));
+    assert!(r.as_ref().is_err_and(|e| e.contains("nie szuka usług")), "{r:?}");
+    assert!(!calls.contains("enable") && !calls.contains("daemon-reload"), "{calls}");
+    assert_eq!(std::fs::read_to_string(&conf_file).unwrap(), "");
+    unsafe { std::env::remove_var("FAKE_UNIT_PATH") };
 
     // Adding an account when `rclone` is missing from PATH fails cleanly without polluting rclone.conf.
     let empty_bin = d.path().join("empty_bin");

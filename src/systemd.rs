@@ -7,10 +7,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
+// Serialises installs within this process; the pid in the temp name separates processes.
 static TEMPLATE_LOCK: Mutex<()> = Mutex::new(());
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const UNIT_TEMPLATE: &str = include_str!("../rclone-gdrive@.service");
 
@@ -130,8 +129,7 @@ pub fn install_template_in(dir: &Path) -> io::Result<InstallAction> {
         }
         Err(e) => return Err(e),
     };
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".rclone-gdrive@.service.tmp.{}.{seq}", std::process::id())); // no .service suffix: systemd ignores it
+    let tmp = dir.join(format!(".rclone-gdrive@.service.tmp.{}", std::process::id())); // no .service suffix: systemd ignores it
     if let Err(e) = std::fs::write(&tmp, UNIT_TEMPLATE) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -164,6 +162,15 @@ pub fn install_template() -> Result<(), String> {
     let dir = template_dir();
     if !dir.is_absolute() {
         return Err("brak zmiennej HOME: nie można ustalić katalogu usług systemd".into());
+    }
+    // systemd fixes its unit search path from its own environment at startup (import-environment does not move
+    // it), so ask it: a template installed anywhere else is never found (e.g. XDG_CONFIG_HOME set only in a shell).
+    let unit_path = systemctl(&["show", "-p", "UnitPath", "--value"])?;
+    if !unit_path.split_whitespace().any(|p| Path::new(p) == dir) {
+        return Err(format!(
+            "systemd nie szuka usług w {} (aplikacja ma inne XDG_CONFIG_HOME niż systemd). Uruchom aplikację z menu.",
+            dir.display()
+        ));
     }
     let action = install_template_in(&dir).map_err(|e| format!("nie można zainstalować usługi systemd: {e}"))?;
     if action != InstallAction::Unchanged {

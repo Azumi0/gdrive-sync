@@ -36,26 +36,20 @@ fn check_rclone_available() -> Result<(), String> {
     Ok(())
 }
 
-/// The mount service runs with the systemd user manager's environment, not this process's. If rclone.conf or the
-/// unit directory resolve elsewhere there (e.g. `RCLONE_CONFIG` set only in a shell profile), the account would be
-/// written where the service never looks.
-fn check_service_sees_same_paths() -> Result<(), String> {
+/// The mount service runs with the systemd user manager's environment, not this process's. If rclone.conf resolves
+/// elsewhere there (e.g. `RCLONE_CONFIG` set only in a shell profile), the account would be written where the
+/// service never looks. (The unit directory is checked against systemd itself in `install_template`.)
+fn check_service_sees_same_conf() -> Result<(), String> {
     let env = systemd::manager_env().map_err(|e| format!("nie można odczytać środowiska systemd: {e}"))?;
     let var = |k: &str| env.get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = var("HOME").or_else(|| std::env::var_os("HOME").map(PathBuf::from)).unwrap_or_default();
-    let conf_there = conf::conf_path_from(var("RCLONE_CONFIG"), var("XDG_CONFIG_HOME"), &home);
-    let units_there = var("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")).join("systemd/user");
-    for (what, here, there) in [
-        ("rclone.conf", conf::conf_path(), conf_there),
-        ("katalog usług systemd", systemd::template_dir(), units_there),
-    ] {
-        if here != there {
-            return Err(format!(
-                "{what}: aplikacja widzi {}, a usługi systemd {}. Uruchom aplikację z menu albo przekaż zmienne do systemd: systemctl --user import-environment RCLONE_CONFIG XDG_CONFIG_HOME",
-                here.display(),
-                there.display()
-            ));
-        }
+    let (here, there) = (conf::conf_path(), conf::conf_path_from(var("RCLONE_CONFIG"), var("XDG_CONFIG_HOME"), &home));
+    if here != there {
+        return Err(format!(
+            "aplikacja używa {}, a usługi systemd {}. Uruchom aplikację z menu albo przekaż zmienną do systemd: systemctl --user import-environment RCLONE_CONFIG",
+            here.display(),
+            there.display()
+        ));
     }
     Ok(())
 }
@@ -75,7 +69,7 @@ pub fn add_account(
             return Err("nieprawidłowy Client ID lub Client secret".into());
         }
     }
-    check_service_sees_same_paths()?;
+    check_service_sees_same_conf()?;
     let created = creds.is_some();
     if let Some((id, secret)) = creds {
         // Checked here, not only in the form: the rollback below deletes the remote, which must never be the user's own.
@@ -356,7 +350,7 @@ pub fn may_remove(p: Pending) -> Result<(), String> {
     match p {
         Pending::Files(0) => Ok(()),
         Pending::Files(n) => Err(format!(
-            "{}. Uruchom usługę i poczekaj na zakończenie wysyłania (jeśli konto jest w błędzie, najpierw „Zaloguj ponownie”: bez ważnego logowania nic się nie wyśle).",
+            "{}. Poczekaj na zakończenie wysyłania; usługa musi przy tym działać (jeśli konto jest w błędzie, najpierw „Zaloguj ponownie”: bez ważnego logowania nic się nie wyśle).",
             polish_waiting(n)
         )),
         Pending::Stale(n) => Err(format!(

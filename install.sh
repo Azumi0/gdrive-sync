@@ -14,6 +14,11 @@ have=$(rclone version | sed -n '1s/^rclone v\([0-9.]*\).*/\1/p')
 [ -n "$have" ] && printf '1.68.0\n%s\n' "$have" | sort -VC || { echo "rclone ${have:-unknown} is too old: 1.68.0 or newer is required"; exit 1; }
 conf=$(rclone config file | tail -1)
 [ -f "$conf" ] || { echo "no rclone config at $conf; run 'rclone config' first"; exit 1; }
+# Same rule as the GUI: the service gets the systemd user manager's environment, not this shell's, so it must
+# find the same rclone.conf (let rclone itself resolve it with the manager's RCLONE_CONFIG/XDG_CONFIG_HOME).
+mapfile -t svc_env < <(systemctl --user show-environment | grep -E '^(RCLONE_CONFIG|XDG_CONFIG_HOME)=' || true)
+svc_conf=$(env -i HOME="$HOME" "${svc_env[@]}" /usr/bin/rclone config file | tail -1)
+[ "$svc_conf" = "$conf" ] || { echo "this shell uses $conf, but the systemd services would read $svc_conf; run: systemctl --user import-environment RCLONE_CONFIG"; exit 1; }
 if grep -Eq '^[[:space:]]*RCLONE_ENCRYPT_V0:[[:space:]]*$' "$conf"; then
   echo "encrypted rclone.conf ($conf) is not supported" >&2
   exit 1
@@ -29,6 +34,9 @@ for r in "$@"; do
 done
 chmod 600 "$conf"
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+# systemd fixed its unit search path at startup; a template installed anywhere else is never found.
+systemctl --user show -p UnitPath --value | tr ' ' '\n' | grep -qxF "$unit_dir" \
+  || { echo "systemd does not look for units in $unit_dir (XDG_CONFIG_HOME differs from systemd's); run without it"; exit 1; }
 mkdir -p "$unit_dir"
 # Same rule as the GUI: install when missing; replace when written for another version (old copy kept as .bak);
 # a copy with the current version, or a symlink, is left alone.
