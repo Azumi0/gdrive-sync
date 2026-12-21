@@ -6,8 +6,13 @@ use std::path::{Path, PathBuf};
 
 /// `$XDG_CONFIG_HOME/gdrive-sync/settings` (default `~/.config/...`); None without HOME, never a relative path.
 pub fn path() -> Option<PathBuf> {
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let base = var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|h| h.join(".config")))?;
+    path_from(std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from), std::env::var_os("HOME").map(PathBuf::from))
+}
+
+/// A relative `$XDG_CONFIG_HOME` is ignored, as the XDG spec says; it would put the secret wherever the app was started.
+fn path_from(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let abs = |p: Option<PathBuf>| p.filter(|p| p.is_absolute());
+    let base = abs(xdg).or_else(|| abs(home).map(|h| h.join(".config")))?;
     Some(base.join("gdrive-sync").join("settings"))
 }
 
@@ -55,6 +60,16 @@ mod tests {
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(save_to(&p, "a b", "sec").is_err());
         assert_eq!(load_from(&p).unwrap().0, "id.apps.googleusercontent.com", "a refused save leaves the file alone");
+    }
+
+    #[test]
+    fn path_ignores_relative_and_empty_bases() {
+        let p = |x: Option<&str>, h: Option<&str>| path_from(x.map(PathBuf::from), h.map(PathBuf::from));
+        assert_eq!(p(Some("/x"), Some("/h")), Some(PathBuf::from("/x/gdrive-sync/settings")));
+        assert_eq!(p(Some("rel"), Some("/h")), Some(PathBuf::from("/h/.config/gdrive-sync/settings")));
+        assert_eq!(p(Some(""), Some("/h")), Some(PathBuf::from("/h/.config/gdrive-sync/settings")));
+        assert_eq!(p(None, Some("rel")), None);
+        assert_eq!(p(None, None), None);
     }
 
     #[test]

@@ -64,7 +64,8 @@ export component AddDialog inherits Modal {
     }
     if !AppState.add-busy : VerticalLayout {
         spacing: Theme.space-m;
-        if !AppState.add-name-locked && !AppState.add-has-global : Text {
+        // Shown with the key fields, so a user ticking "Własny klucz" also learns how to make one.
+        if (AppState.add-has-global ? AppState.add-own-client : !AppState.add-name-locked) : Text {
             text: "Dysk Google podłączasz własnym klientem OAuth (typ „Aplikacja komputerowa”, zakres „drive”). Jak go utworzyć: sekcja „Klient OAuth” w README.";
             wrap: word-wrap;
             color: Theme.text-muted;

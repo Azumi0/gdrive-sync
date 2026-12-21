@@ -182,16 +182,18 @@ pub fn new_section(name: &str, c: &Client) -> String {
 
 /// `text` with `keys` set in section `name`, or None when there is no such section. An empty or missing value removes
 /// the key. Every occurrence is dropped from every `[name]` block (rclone merges duplicate sections, last key wins),
-/// and the new lines go after the last key line of the last block; comments stay where they are.
+/// and the new lines go after the last key line of the last block; comments and line endings stay as they are.
 pub fn rewrite_section(text: &str, name: &str, keys: &[(&str, Option<&str>)]) -> Option<String> {
-    let mut out: Vec<String> = Vec::new();
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let text = if text.is_empty() || text.ends_with('\n') { text.to_string() } else { format!("{text}{eol}") };
+    let mut out: Vec<&str> = Vec::new();
     let mut in_target = false;
     let mut insert_at = None;
-    for line in text.lines() {
+    for line in text.split_inclusive('\n') {
         let t = line.trim();
         if let Some(h) = t.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             in_target = h == name;
-            out.push(line.to_string());
+            out.push(line);
             if in_target {
                 insert_at = Some(out.len());
             }
@@ -202,17 +204,19 @@ pub fn rewrite_section(text: &str, name: &str, keys: &[(&str, Option<&str>)]) ->
                 if keys.iter().any(|(key, _)| *key == k.trim()) {
                     continue;
                 }
-                out.push(line.to_string());
+                out.push(line);
                 insert_at = Some(out.len());
                 continue;
             }
         }
-        out.push(line.to_string());
+        out.push(line);
     }
     let at = insert_at?;
-    let new = keys.iter().filter_map(|(k, v)| v.filter(|v| !v.is_empty()).map(|v| format!("{k} = {v}")));
-    out.splice(at..at, new);
-    Some(out.join("\n") + "\n")
+    let new: Vec<String> = keys.iter().filter_map(|(k, v)| v.filter(|v| !v.is_empty()).map(|v| format!("{k} = {v}{eol}"))).collect();
+    let mut result: Vec<&str> = out[..at].to_vec();
+    result.extend(new.iter().map(String::as_str));
+    result.extend_from_slice(&out[at..]);
+    Some(result.concat())
 }
 
 pub fn append_section_to(path: &Path, section: &str) -> io::Result<()> {
@@ -243,6 +247,11 @@ pub fn append_section(section: &str) -> io::Result<()> {
 /// Replaces `path` with `text` atomically, readable only by the user: a crash mid-write never truncates the file that
 /// holds every account's token. A symlink is written through to its target (as rclone does), not replaced.
 pub fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    write_private_if(path, text, |_| true).map(|_| ())
+}
+
+/// `write_private`, asking `still(path)` right before the rename: false leaves the file alone and returns Ok(false).
+fn write_private_if(path: &Path, text: &str, still: impl Fn(&Path) -> bool) -> io::Result<bool> {
     let path = match std::fs::canonicalize(path) {
         Ok(p) => p,
         Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
@@ -252,32 +261,60 @@ pub fn write_private(path: &Path, text: &str) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let file = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = dir.join(format!(".{file}.gdrive-sync-{}.tmp", std::process::id()));
-    let written = (|| -> io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        // A temp file left by a crash keeps its old mode unless tightened.
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let open = || std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp);
+    let written = (|| -> io::Result<bool> {
+        // Never opened through whatever sits at the temp name (a crash's leftover, or a planted link): it is removed
+        // (a link itself, not its target) and created afresh.
+        let mut f = match open() {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                std::fs::remove_file(&tmp)?;
+                open()?
+            }
+            r => r?,
+        };
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
-        std::fs::rename(&tmp, &path)
+        if !still(&path) {
+            return Ok(false);
+        }
+        std::fs::rename(&tmp, &path)?;
+        Ok(true)
     })();
-    if written.is_err() {
+    if !matches!(written, Ok(true)) {
         let _ = std::fs::remove_file(&tmp);
+    } else if let Ok(d) = std::fs::File::open(dir) {
+        // Best effort: the rename is done, so an error here must not read as a failed write.
+        let _ = d.sync_all();
     }
     written
 }
 
+/// What changes when another process (a mount saving a refreshed token: rclone writes a temp file and renames it)
+/// rewrites the file.
+fn stamp(path: &Path) -> Option<(u64, i64, i64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.ino(), m.mtime(), m.mtime_nsec(), m.size()))
+}
+
 /// Puts account `name` on client `c`: written straight into the file (never via `rclone config update`, whose
 /// arguments `ps` would show), an empty id/secret removing the key and `own` setting or removing the marker.
+/// A file rewritten meanwhile (by a mount saving its token) is read again, so that write is not lost.
 pub fn set_client_in(path: &Path, name: &str, c: &Client) -> Result<(), String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("nie można odczytać {}: {e}", path.display()))?;
-    // The whole file is written back: a lossy read would turn other remotes' non-UTF-8 bytes into U+FFFD for good.
-    let text = String::from_utf8(bytes).map_err(|_| format!("{} zawiera bajty spoza UTF-8; aplikacja go nie zmieni, żeby ich nie uszkodzić", path.display()))?;
-    if is_encrypted(&text) {
-        return Err("zaszyfrowany plik rclone.conf nie jest obsługiwany przez tę aplikację".into());
+    for _ in 0..3 {
+        let before = stamp(path);
+        let bytes = std::fs::read(path).map_err(|e| format!("nie można odczytać {}: {e}", path.display()))?;
+        // The whole file is written back: a lossy read would turn other remotes' non-UTF-8 bytes into U+FFFD for good.
+        let text = String::from_utf8(bytes).map_err(|_| format!("{} zawiera bajty spoza UTF-8; aplikacja go nie zmieni, żeby ich nie uszkodzić", path.display()))?;
+        if is_encrypted(&text) {
+            return Err("zaszyfrowany plik rclone.conf nie jest obsługiwany przez tę aplikację".into());
+        }
+        let keys = [("client_id", Some(c.id.as_str())), ("client_secret", Some(c.secret.as_str())), (OWN_CLIENT, c.own.then_some("true"))];
+        let new = rewrite_section(&text, name, &keys).ok_or_else(|| format!("brak konta [{name}] w rclone.conf"))?;
+        if write_private_if(path, &new, |p| stamp(p) == before).map_err(|e| format!("nie można zapisać {}: {e}", path.display()))? {
+            return Ok(());
+        }
     }
-    let keys = [("client_id", Some(c.id.as_str())), ("client_secret", Some(c.secret.as_str())), (OWN_CLIENT, c.own.then_some("true"))];
-    let new = rewrite_section(&text, name, &keys).ok_or_else(|| format!("brak konta [{name}] w rclone.conf"))?;
-    write_private(path, &new).map_err(|e| format!("nie można zapisać {}: {e}", path.display()))
+    Err(format!("{} zmieniał się w trakcie zapisu; spróbuj ponownie", path.display()))
 }
 
 pub fn set_client(name: &str, c: &Client) -> Result<(), String> {
@@ -466,5 +503,45 @@ mod tests {
         let err = set_client_in(&p, "acc", &client("new", "news", true)).unwrap_err();
         assert!(err.contains("UTF-8"), "{err}");
         assert_eq!(std::fs::read(&p).unwrap(), orig);
+    }
+
+    #[test]
+    fn rewrite_section_keeps_crlf_and_handles_a_last_line_without_newline() {
+        let crlf = "[acc]\r\nclient_id = old\r\n\r\n[b]\r\ntype = local\r\n";
+        let out = rewrite_section(crlf, "acc", &[("client_id", Some("new"))]).unwrap();
+        assert_eq!(out, "[acc]\r\nclient_id = new\r\n\r\n[b]\r\ntype = local\r\n");
+        let tail = "[b]\ntype = local\n\n[acc]\ntype = drive";
+        let out = rewrite_section(tail, "acc", &[("client_id", Some("new"))]).unwrap();
+        assert_eq!(out, "[b]\ntype = local\n\n[acc]\ntype = drive\nclient_id = new\n");
+    }
+
+    #[test]
+    fn write_private_replaces_whatever_sits_at_the_temp_name() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("rclone.conf");
+        let target = d.path().join("elsewhere");
+        std::fs::write(&target, "keep").unwrap();
+        let tmp = d.path().join(format!(".rclone.conf.gdrive-sync-{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&target, &tmp).unwrap();
+        write_private(&p, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep", "the link was not followed");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(std::fs::symlink_metadata(&tmp).is_err(), "no temp file left behind");
+    }
+
+    #[test]
+    fn a_file_rewritten_meanwhile_is_not_overwritten() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("rclone.conf");
+        std::fs::write(&p, "old").unwrap();
+        let before = stamp(&p);
+        // A mount saving its token the way rclone does: same length, new file renamed over the old one.
+        let other = d.path().join("other");
+        std::fs::write(&other, "new").unwrap();
+        std::fs::rename(&other, &p).unwrap();
+        assert!(!write_private_if(&p, "ours", |q| stamp(q) == before).unwrap());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1, "no temp file left behind");
     }
 }
