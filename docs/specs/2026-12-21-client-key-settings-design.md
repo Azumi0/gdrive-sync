@@ -45,8 +45,8 @@ Client ID i Client secret nie są wkompilowane w aplikację (użytkownik podaje 
 
 Klucz docelowy: pola formularza (checkbox zaznaczony) albo klucz globalny (odznaczony). Znacznik docelowy: obecny, gdy checkbox jest zaznaczony.
 
-1. Jeśli klucz i znacznik docelowy są takie jak w sekcji konta, wszystko działa jak dziś: `rclone config reconnect`, potem `systemd::restart_unless_running`.
-2. W przeciwnym razie:
+1. Jeśli `client_id` i `client_secret` docelowe są takie jak w sekcji konta, wszystko działa jak dziś: `rclone config reconnect`, potem `systemd::restart_unless_running`. Gdy różni się tylko znacznik, aplikacja zapisuje go w `rclone.conf` przed logowaniem, bez ostrzeżenia i bez restartu (token pasuje do klucza bez względu na znacznik).
+2. Gdy różni się `client_id` albo `client_secret`:
    1. Pierwsze kliknięcie „Zaloguj w przeglądarce” niczego nie zmienia: okno pokazuje ostrzeżenie (usługa zostanie zrestartowana, pliki otwarte w `~/GoogleDrive/<nazwa>` zostaną zamknięte, niewysłane wyślą się po restarcie), a przycisk zmienia się na „Zmień klucz i zaloguj”. Dopiero drugie kliknięcie uruchamia przepływ. (Okno potwierdzenia „Zatrzymaj” nie może się pokazać, gdy okno logowania jest otwarte, a restart nie gubi kolejki, więc nie sprawdzamy jej tutaj.)
    2. Aplikacja zapamiętuje obecne `client_id`, `client_secret` i znacznik.
    3. Zapisuje klucz i znacznik docelowy bezpośrednio w `rclone.conf` (nie przez `rclone config update`: secret w argumentach polecenia byłby widoczny w `ps`, a README obiecuje, że tak nie jest). Zapis podmienia plik atomowo (plik tymczasowy `0600` w tym samym katalogu, potem `rename`, dowiązanie symboliczne zapisywane w swój cel), usuwa każde wystąpienie zmienianych kluczy we wszystkich blokach `[nazwa]` i dopisuje nowe za ostatnią linią klucza ostatniego bloku. Brak znacznika albo pusty klucz oznacza usunięcie linii.
