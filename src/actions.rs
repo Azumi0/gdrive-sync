@@ -58,22 +58,35 @@ pub fn polish_waiting(n: usize) -> String {
     }
 }
 
-/// rclone's cache root as the mount service sees it: the service gets the systemd user manager's environment,
-/// which can differ from this process's (e.g. XDG_CACHE_HOME set only in a shell profile).
-fn cache_root() -> PathBuf {
-    let env = systemd::manager_env();
-    let get = |k: &str| match &env {
-        Some(m) => m.get(k).cloned(),
-        None => std::env::var(k).ok(),
+/// rclone's cache root for one environment: `$RCLONE_CACHE_DIR`, else `$XDG_CACHE_HOME/rclone`, else `~/.cache/rclone`.
+fn cache_root_from(get: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    let get = |k: &str| get(k).filter(|v| !v.is_empty());
+    let root = if let Some(dir) = get("RCLONE_CACHE_DIR") {
+        PathBuf::from(dir)
+    } else if let Some(xdg) = get("XDG_CACHE_HOME") {
+        PathBuf::from(xdg).join("rclone")
+    } else {
+        PathBuf::from(get("HOME").ok_or("brak HOME")?).join(".cache/rclone")
+    };
+    // systemctl show-environment prints values with special characters as $'...'; a path we cannot read back
+    // must not turn into "nothing unsent" for a directory that does not exist.
+    if root.to_string_lossy().contains("$'") || !root.is_absolute() {
+        return Err(format!("nie umiem odczytać ścieżki cache rclone: {}", root.display()));
     }
-    .filter(|v| !v.is_empty());
-    if let Some(dir) = get("RCLONE_CACHE_DIR") {
-        return PathBuf::from(dir);
+    Ok(root)
+}
+
+/// Every place the account's cache may be: as this process sees it and as the mount service sees it (the systemd
+/// user manager's environment, which can differ, e.g. XDG_CACHE_HOME set only in a shell profile).
+fn cache_roots() -> Result<Vec<PathBuf>, String> {
+    let mut roots = vec![cache_root_from(|k| std::env::var(k).ok())?];
+    if let Some(env) = systemd::manager_env() {
+        let r = cache_root_from(|k| env.get(k).cloned().or_else(|| if k == "HOME" { std::env::var(k).ok() } else { None }))?;
+        if !roots.contains(&r) {
+            roots.push(r);
+        }
     }
-    get("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(get("HOME").unwrap_or_default()).join(".cache"))
-        .join("rclone")
+    Ok(roots)
 }
 
 /// The account's directories under `root/sub`. rclone names them `<name>` or, when backend flags are given on the
@@ -151,23 +164,36 @@ pub fn dirty_files(meta_dir: &Path) -> Result<usize, String> {
 /// The answer for an account whose service is not answering over rc, read from rclone's cache under `root`.
 pub fn pending_in_cache(root: &Path, name: &str) -> Pending {
     let scan = || -> Result<Pending, String> {
-        let mut has_data = false;
-        for d in account_dirs(root, "vfs", name)? {
-            has_data |= has_files(&d)?;
-        }
-        let (mut dirty, mut total) = (0, 0);
+        let mut dirty = 0;
         for d in account_dirs(root, "vfsMeta", name)? {
-            let (d, t) = dirty_and_total(&d)?;
-            dirty += d;
-            total += t;
+            dirty += dirty_and_total(&d)?.0;
         }
-        Ok(if total == 0 && has_data { Pending::Unknown(format!("cache {name} ma pliki, ale brak metadanych")) } else { Pending::Files(dirty) })
+        // Data and metadata are paired per directory: metadata under `acc{old}` says nothing about data in `acc{new}`.
+        for d in account_dirs(root, "vfs", name)? {
+            let meta = root.join("vfsMeta").join(d.file_name().unwrap_or_default());
+            if has_files(&d)? && dirty_and_total(&meta)?.1 == 0 {
+                return Ok(Pending::Unknown(format!("cache {} ma pliki, ale brak metadanych", d.display())));
+            }
+        }
+        Ok(Pending::Files(dirty))
     };
     scan().unwrap_or_else(Pending::Unknown)
 }
 
+/// The cache answer over every root the account's cache may be in; unknown anywhere is unknown overall.
 pub fn pending_in_default_cache(name: &str) -> Pending {
-    pending_in_cache(&cache_root(), name)
+    let roots = match cache_roots() {
+        Ok(r) => r,
+        Err(e) => return Pending::Unknown(e),
+    };
+    let mut total = 0;
+    for root in roots {
+        match pending_in_cache(&root, name) {
+            Pending::Files(n) => total += n,
+            unknown => return unknown,
+        }
+    }
+    Pending::Files(total)
 }
 
 /// One place that answers "is anything unsent?", for Remove and Stop.
@@ -218,10 +244,11 @@ pub fn remove_account(name: &str) -> Result<(), String> {
     let _ = std::fs::remove_dir(systemd::mount_dir(name)); // only succeeds when empty
     let _ = std::fs::remove_file(rc::socket_path(name));
     // The account's cache (up to the 10G limit) is useless without the account; nothing in it is unsent (checked above).
-    let root = cache_root();
-    for sub in ["vfs", "vfsMeta"] {
-        for d in account_dirs(&root, sub, name).unwrap_or_default() {
-            let _ = std::fs::remove_dir_all(d);
+    for root in cache_roots().unwrap_or_default() {
+        for sub in ["vfs", "vfsMeta"] {
+            for d in account_dirs(&root, sub, name).unwrap_or_default() {
+                let _ = std::fs::remove_dir_all(d);
+            }
         }
     }
     Ok(())
@@ -285,10 +312,24 @@ mod tests {
         assert_eq!(pending_in_cache(d.path(), "acc"), Pending::Files(2));
         let dirs = account_dirs(d.path(), "vfsMeta", "acc").unwrap();
         assert_eq!(dirs.len(), 2);
-        // data under a suffixed dir with no metadata anywhere: unknown, not zero
+        // data under a suffixed dir with no metadata of its own: unknown, even if another suffix has metadata
         let e = tempfile::tempdir().unwrap();
-        write(e.path(), "vfs/acc{zz}/doc.txt", "data");
+        write(e.path(), "vfs/acc{new}/doc.txt", "data");
+        write(e.path(), "vfsMeta/acc{old}/x.txt", "{\"Dirty\": false}");
         assert!(matches!(pending_in_cache(e.path(), "acc"), Pending::Unknown(_)));
+    }
+
+    #[test]
+    fn cache_root_follows_rclone_and_refuses_unreadable_paths() {
+        fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+            move |k| pairs.iter().find(|(a, _)| *a == k).map(|(_, v)| v.to_string())
+        }
+        assert_eq!(cache_root_from(env(&[("HOME", "/h")])), Ok(PathBuf::from("/h/.cache/rclone")));
+        assert_eq!(cache_root_from(env(&[("HOME", "/h"), ("XDG_CACHE_HOME", "/x")])), Ok(PathBuf::from("/x/rclone")));
+        assert_eq!(cache_root_from(env(&[("HOME", "/h"), ("XDG_CACHE_HOME", "/x"), ("RCLONE_CACHE_DIR", "/r")])), Ok(PathBuf::from("/r")));
+        assert!(cache_root_from(env(&[])).is_err());
+        assert!(cache_root_from(env(&[("HOME", "$'/h\\nx'")])).is_err());
+        assert!(cache_root_from(env(&[("HOME", "rel")])).is_err());
     }
 
     #[test]

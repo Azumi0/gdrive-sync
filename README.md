@@ -11,7 +11,7 @@ Dyski Google zamontowane w `~/GoogleDrive/<konto>` jak „Dysk Google dla komput
 
 ## Wymagania
 
-- Linux z systemd (sesja użytkownika), FUSE 3 (`fusermount3`) i [rclone](https://rclone.org/install/) w `/usr/bin/rclone`, **w wersji 1.68.2 lub nowszej** (kolejka wysyłania `vfs/queue`; testowane z 1.69.3). Debian 12 i Ubuntu 24.04 mają w repozytorium starszą wersję: wtedy zainstaluj rclone ze strony projektu. Ze starszym rclone okno nie pokaże kolejki, a usunięcie działającego konta będzie zawsze odmawiane; `install.sh` odmawia instalacji.
+- Linux z systemd (sesja użytkownika), FUSE 3 (`fusermount3`) i [rclone](https://rclone.org/install/) w `/usr/bin/rclone`, **w wersji 1.68.0 lub nowszej** (kolejka wysyłania `vfs/queue`; testowane z 1.69.3). Debian 12 i Ubuntu 24.04 mają w repozytorium starszą wersję: wtedy zainstaluj rclone ze strony projektu. Ze starszym rclone okno nie pokaże kolejki, a usunięcie działającego konta będzie zawsze odmawiane; `install.sh` odmawia instalacji.
 - Do zbudowania aplikacji: Rust (`rustup`). Okno uruchomiono tylko w jednej sesji pulpitu (Wayland + XWayland); inne środowiska nie były sprawdzane.
 - Własny klient OAuth Google (poniżej).
 

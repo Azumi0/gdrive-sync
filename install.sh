@@ -9,9 +9,9 @@ done
 command -v systemctl >/dev/null || { echo "missing: systemctl"; exit 1; }
 # The service runs /usr/bin/rclone, so check and use that one, not whatever is first in PATH.
 rclone() { /usr/bin/rclone "$@"; }
-# vfs/queue (upload queue over the rc socket) needs rclone 1.68.2 or newer.
+# vfs/queue (upload queue over the rc socket) needs rclone 1.68.0 or newer.
 have=$(rclone version | sed -n '1s/^rclone v\([0-9.]*\).*/\1/p')
-[ "$(printf '%s\n' 1.68.2 "$have" | sort -V | head -1)" = 1.68.2 ] || { echo "rclone $have is too old: 1.68.2 or newer is required"; exit 1; }
+[ "$(printf '%s\n' 1.68.0 "$have" | sort -V | head -1)" = 1.68.0 ] || { echo "rclone $have is too old: 1.68.0 or newer is required"; exit 1; }
 conf=$(rclone config file | tail -1)
 [ -f "$conf" ] || { echo "no rclone config at $conf; run 'rclone config' first"; exit 1; }
 # Same rule as the GUI: the name becomes a systemd instance, a directory and an argument.
