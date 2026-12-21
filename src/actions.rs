@@ -8,7 +8,8 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 
 /// Add a new account (`creds` = Some) or log an existing one in again (None).
-pub fn add_account(name: &str, creds: Option<(String, String)>, on_url: impl Fn(String) + Send + 'static, cancel: &AtomicBool) -> Result<(), String> {
+/// Ok(true): a re-login whose mount was running and still uses the previous login.
+pub fn add_account(name: &str, creds: Option<(String, String)>, on_url: impl Fn(String) + Send + 'static, cancel: &AtomicBool) -> Result<bool, String> {
     if !conf::valid_name(name) {
         return Err("nieprawidłowa nazwa konta".into());
     }
@@ -32,9 +33,9 @@ pub fn add_account(name: &str, creds: Option<(String, String)>, on_url: impl Fn(
         return Err(e);
     }
     if created {
-        systemd::enable_now(name).map_err(|e| format!("konto dodane, ale usługa nie wystartowała: {e}"))
+        systemd::enable_now(name).map(|_| false).map_err(|e| format!("konto dodane, ale usługa nie wystartowała: {e}"))
     } else {
-        systemd::restart_unless_running(name)
+        systemd::restart_unless_running(name).map(|restarted| !restarted)
     }
 }
 

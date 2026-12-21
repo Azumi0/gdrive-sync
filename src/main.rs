@@ -246,12 +246,22 @@ fn main() -> Result<(), slint::PlatformError> {
                     actions::add_account(&name, (!locked).then_some((id, secret)), on_url, &cancel)
                 };
                 let was_cancelled = cancel.load(Ordering::SeqCst);
-                let _ = wake.send(if locked { PollWake::InvalidateEmail(name) } else { PollWake::Refresh });
+                let _ = wake.send(if locked { PollWake::InvalidateEmail(name.clone()) } else { PollWake::Refresh });
                 let _ = w.upgrade_in_event_loop(move |ui| {
                     let st = ui.global::<AppState>();
                     st.set_add_busy(false);
                     match result {
-                        Ok(()) => st.set_add_visible(false),
+                        Ok(kept_running) => {
+                            st.set_add_visible(false);
+                            if kept_running {
+                                // Which Google account was chosen is unknown (rclone's drive backend has no userinfo), so always say it.
+                                st.set_message_title("Usługa działa dalej na poprzednim logowaniu".into());
+                                st.set_message_text(format!(
+                                    "Nowe logowanie jest zapisane. Usługa {name} działała, więc aplikacja jej nie restartowała, żeby nie przerwać pracy na otwartych plikach. Jeśli wybrano to samo konto Google co wcześniej, nie musisz nic robić. Jeśli inne, zatrzymaj i uruchom usługę. Bez tego folder przełączy się na nowe konto dopiero wtedy, gdy rclone odświeży token, czyli w ciągu godziny."
+                                ).into());
+                                st.set_message_visible(true);
+                            }
+                        }
                         Err(_) if was_cancelled => st.set_add_visible(false),
                         Err(e) => st.set_add_error(e.into()),
                     }

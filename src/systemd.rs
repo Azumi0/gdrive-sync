@@ -216,16 +216,16 @@ pub fn start(account: &str) -> Result<(), String> {
 
 /// Used after a new login; also re-enables an account that had been stopped, since it is being used again.
 /// A running mount is not restarted: that would unmount under open files, and rclone re-reads the token from
-/// rclone.conf by itself once the one it holds stops working.
-pub fn restart_unless_running(account: &str) -> Result<(), String> {
+/// rclone.conf by itself once the one it holds stops working. Ok(false) = it was running and left alone.
+pub fn restart_unless_running(account: &str) -> Result<bool, String> {
     require_valid_name(account)?;
     install_template()?;
     systemctl(&["enable", &unit(account)])?;
     if states(&[account.to_string()])?.get(account).is_some_and(|i| i.active == "active") {
-        return Ok(());
+        return Ok(false);
     }
     let _ = systemctl(&["reset-failed", &unit(account)]);
-    systemctl(&["restart", &unit(account)]).map(|_| ())
+    systemctl(&["restart", &unit(account)]).map(|_| true)
 }
 
 /// Parse `systemctl show-environment` (`KEY=value` lines; values with special characters come as `$'...'`,
