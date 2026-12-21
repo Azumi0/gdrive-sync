@@ -3,20 +3,44 @@
 
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn conf_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("RCLONE_CONFIG") {
+    if let Some(p) = std::env::var_os("RCLONE_CONFIG").filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
     }
     let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
     base.join("rclone").join("rclone.conf")
 }
 
+/// Reads a config file as lossy UTF-8 (tolerating stray non-UTF-8 bytes in unrelated comments/remotes);
+/// a missing file is treated as empty, while other I/O errors are returned.
+pub fn read_raw(path: &Path) -> io::Result<String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn is_encrypted(text: &str) -> bool {
+    text.lines().any(|l| l.trim() == "RCLONE_ENCRYPT_V0:")
+}
+
+pub fn read_checked() -> Result<String, String> {
+    let path = conf_path();
+    let text = read_raw(&path).map_err(|e| format!("nie można odczytać {}: {e}", path.display()))?;
+    if is_encrypted(&text) {
+        return Err("zaszyfrowany plik rclone.conf nie jest obsługiwany przez tę aplikację".into());
+    }
+    Ok(text)
+}
+
 pub fn read() -> String {
-    std::fs::read_to_string(conf_path()).unwrap_or_default()
+    read_raw(&conf_path()).unwrap_or_default()
 }
 
 type Section = (String, Vec<(String, String)>);
@@ -25,6 +49,9 @@ pub fn sections(text: &str) -> Vec<Section> {
     let mut out: Vec<Section> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             out.push((name.to_string(), Vec::new()));
         } else if let (Some((k, v)), Some(cur)) = (line.split_once('='), out.last_mut()) {
@@ -35,7 +62,8 @@ pub fn sections(text: &str) -> Vec<Section> {
 }
 
 fn get<'a>(s: &'a Section, key: &str) -> Option<&'a str> {
-    s.1.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    // rclone's INI parser takes the last occurrence when a key is repeated.
+    s.1.iter().rfind(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
 
 /// Key written into every section this app creates. Remotes without it (the user's own) are never listed,
@@ -83,17 +111,28 @@ pub fn new_section(name: &str, client_id: &str, client_secret: &str) -> String {
     format!("[{name}]\ntype = drive\nclient_id = {client_id}\nclient_secret = {client_secret}\nscope = drive\n{MARKER} = true\n")
 }
 
-pub fn append_section(section: &str) -> io::Result<()> {
-    let path = conf_path();
+pub fn append_section_to(path: &Path, section: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
     }
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut f = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(&path)?;
+    let existing = read_raw(path)?;
+    if is_encrypted(&existing) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "zaszyfrowany plik rclone.conf nie jest obsługiwany",
+        ));
+    }
+    let mut f = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
     // A file created earlier with looser rights keeps them unless we tighten them: it holds tokens.
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     let sep = if existing.is_empty() || existing.ends_with("\n\n") { "" } else if existing.ends_with('\n') { "\n" } else { "\n\n" };
     f.write_all(format!("{sep}{section}").as_bytes())
+}
+
+pub fn append_section(section: &str) -> io::Result<()> {
+    append_section_to(&conf_path(), section)
 }
 
 #[cfg(test)]
@@ -119,6 +158,13 @@ mod tests {
     }
 
     #[test]
+    fn comments_ignored_and_last_duplicate_key_wins() {
+        let text = "# [commented]\n; comment = ignored\n[acc]\ntype = drive\n# gdrive_sync = true\ngdrive_sync = false\ngdrive_sync = true\n; token = fake\n";
+        assert_eq!(managed_remotes(text), vec!["acc"]);
+        assert!(!has_token(text, "acc"));
+    }
+
+    #[test]
     fn name_validation_blocks_unsafe_names() {
         for ok in ["gdrive1", "Praca-2", "a_b"] {
             assert!(valid_name(ok), "{ok}");
@@ -135,13 +181,31 @@ mod tests {
         let p = d.path().join("rclone.conf");
         std::fs::write(&p, "[old]\ntype = drive").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-        // SAFETY: tests in this module are the only users of RCLONE_CONFIG and run in one thread here.
-        unsafe { std::env::set_var("RCLONE_CONFIG", &p) };
-        append_section(&new_section("new", "i", "s")).unwrap();
+        append_section_to(&p, &new_section("new", "i", "s")).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(exists(&text, "old"));
         assert_eq!(managed_remotes(&text), vec!["new"]);
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
-        unsafe { std::env::remove_var("RCLONE_CONFIG") };
+    }
+
+    #[test]
+    fn encrypted_config_is_rejected_without_modification() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("rclone.conf");
+        let orig = "# Encrypted rclone configuration File\n\nRCLONE_ENCRYPT_V0:\nYWJjZGVm\n";
+        std::fs::write(&p, orig).unwrap();
+        assert!(is_encrypted(orig));
+        let err = append_section_to(&p, &new_section("new", "i", "s")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), orig);
+    }
+
+    #[test]
+    fn read_raw_tolerates_non_utf8_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("rclone.conf");
+        std::fs::write(&p, b"# \xff comment\n[ok]\ntype = drive\ngdrive_sync = true\n").unwrap();
+        let text = read_raw(&p).unwrap();
+        assert_eq!(managed_remotes(&text), vec!["ok"]);
     }
 }

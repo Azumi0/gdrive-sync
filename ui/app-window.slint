@@ -26,7 +26,8 @@ component IconButton inherits Rectangle {
     animate background { duration: 150ms; }
     accessible-role: button;
     accessible-label: root.tip;
-    accessible-action-default => { root.clicked(); }
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
     Image {
         source: root.icon;
         width: 15px;
@@ -171,8 +172,12 @@ component AccountItem inherits Rectangle {
                 horizontal-stretch: 2;
                 preferred-width: 0px;
                 min-width: 0px;
-                text: root.item.queued > 0 ? "\{root.item.queued} w kolejce" : "kolejka pusta";
-                color: root.item.queued > 0 ? Theme.accent : Theme.text-faint;
+                text: root.item.queued < 0 ? "stan nieznany"
+                    : root.item.queued > 0 ? "\{root.item.queued} w kolejce"
+                    : "kolejka pusta";
+                color: root.item.queued < 0 ? Theme.warning
+                    : root.item.queued > 0 ? Theme.accent
+                    : Theme.text-faint;
                 font-size: Theme.font-small;
                 vertical-alignment: center;
             }
@@ -185,12 +190,12 @@ component AccountItem inherits Rectangle {
                 }
             }
             HorizontalLayout {
-                width: 128px;
+                width: 152px;
                 spacing: 2px;
                 alignment: end;
                 if root.item.health != Health.stopped : IconButton {
                     icon: @image-url("icons/stop.svg");
-                    tip: root.item.queued > 0 ? "Zatrzymaj usługę (zapytam o potwierdzenie: w kolejce są pliki)" : "Zatrzymaj usługę (nie wystartuje po zalogowaniu)";
+                    tip: root.item.queued != 0 ? "Zatrzymaj usługę (zapytam o potwierdzenie: kolejka nie jest pusta lub nieznana)" : "Zatrzymaj usługę (nie wystartuje po zalogowaniu)";
                     clicked => { root.halt(); }
                 }
                 if root.item.health == Health.stopped || root.item.health == Health.failed : IconButton {
@@ -369,7 +374,7 @@ export component AppWindow inherits Window {
 
             Card {
                 clip: true;
-                height: 36px + max(84px, min(AppState.accounts.length * 66px, 270px));
+                height: AppState.accounts.length == 0 ? 36px + 80px : 36px + max(120px, min(AppState.accounts.length * 72px, 280px));
                 accounts-col := VerticalLayout {
                     ColumnHeader {
                         HorizontalLayout {
@@ -379,12 +384,23 @@ export component AppWindow inherits Window {
                             Text { horizontal-stretch: 3; preferred-width: 0px; min-width: 0px; text: "Konto"; color: Theme.text-faint; font-size: Theme.font-small; font-weight: 600; vertical-alignment: center; }
                             Text { horizontal-stretch: 2; preferred-width: 0px; min-width: 0px; text: "Wysyłanie"; color: Theme.text-faint; font-size: Theme.font-small; font-weight: 600; vertical-alignment: center; }
                             Text { width: 128px; text: "Stan"; color: Theme.text-faint; font-size: Theme.font-small; font-weight: 600; vertical-alignment: center; }
-                            Rectangle { width: 128px; }
+                            Rectangle { width: 152px; }
                         }
                     }
                     if AppState.accounts.length == 0 : Rectangle {
                         height: 80px;
-                        Text { text: "Brak kont — kliknij „Dodaj konto”"; color: Theme.text-faint; }
+                        HorizontalLayout {
+                            padding-left: Theme.space-l;
+                            padding-right: Theme.space-l;
+                            alignment: center;
+                            Text {
+                                text: AppState.conf-error != "" ? AppState.conf-error : "Brak kont — kliknij „Dodaj konto”";
+                                color: AppState.conf-error != "" ? Theme.error : Theme.text-faint;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                                horizontal-alignment: center;
+                            }
+                        }
                     }
                     if AppState.accounts.length > 0 : ListView {
                         vertical-stretch: 1;
@@ -392,10 +408,10 @@ export component AppWindow inherits Window {
                             item: acc;
                             reconnect => { AppState.reconnect(acc.name); }
                             launch => { AppState.start(acc.name); }
-            halt => { AppState.stop(acc.name); }
+                            halt => { AppState.stop(acc.name); }
                             open-folder => { AppState.open-folder(acc.name); }
                             remove => { AppState.remove-ask(acc.name); }
-            copy-diag => { AppState.copy-diagnosis(acc.name); }
+                            copy-diag => { AppState.copy-diagnosis(acc.name); }
                         }
                     }
                 }
@@ -431,7 +447,7 @@ export component AppWindow inherits Window {
     }
 
     // Slint has no clipboard API; select-all + copy on an off-screen input puts the text there.
-    clip := TextInput { x: -200px; y: -200px; width: 10px; height: 10px; text: AppState.clip-text; }
+    clip := TextInput { x: -200px; y: -200px; width: 10px; height: 10px; read-only: true; text: AppState.clip-text; }
     public function copy-clip() {
         clip.select-all();
         clip.copy();

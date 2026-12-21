@@ -24,6 +24,7 @@ export global AppState {
     in property <[AccountRow]> accounts;
     in property <[TransferRow]> transfers;
     in property <string> summary-queued;
+    in property <string> conf-error;
 
     // add / reconnect dialog
     in property <bool> add-visible;
@@ -41,11 +42,12 @@ export global AppState {
     in property <bool> remove-visible;
     in property <string> remove-name;
     in property <int> remove-queued;
+    in property <string> remove-warning;
 
-    // stop confirmation (only asked while uploads are queued)
+    // stop confirmation (only asked while uploads are queued or unknown)
     in property <bool> stop-visible;
     in property <string> stop-name;
-    in property <int> stop-queued;
+    in property <string> stop-warning;
 
     // about / info dialog
     in-out property <bool> info-visible;

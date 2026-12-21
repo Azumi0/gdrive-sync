@@ -1,12 +1,13 @@
-use gdrive_sync::collect::{Account, Collector, Health as Sys, human_size};
+use gdrive_sync::collect::{Collector, Health as Sys, Snapshot, human_size};
 use gdrive_sync::rc::Kind;
+use gdrive_sync::systemd::TemplateStatus;
 use gdrive_sync::{actions, conf, diag, systemd};
 use slint::{ComponentHandle, Model, VecModel};
 use std::cell::RefCell;
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 slint::include_modules!();
@@ -14,8 +15,32 @@ slint::include_modules!();
 thread_local! {
     // UI-thread only; the poller thread reaches them through upgrade_in_event_loop.
     static MODELS: RefCell<Option<(Rc<VecModel<AccountRow>>, Rc<VecModel<TransferRow>>)>> = const { RefCell::new(None) };
-    // Pending uploads per account from the latest poll, only to show a number in the remove dialog.
-    static QUEUES: RefCell<Vec<(String, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+enum PollWake {
+    Refresh,
+    InvalidateEmail(String),
+}
+
+struct BusyGuard(Arc<AtomicBool>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire(flag: &Arc<AtomicBool>) -> Option<BusyGuard> {
+    flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).ok().map(|_| BusyGuard(flag.clone()))
+}
+
+fn close_modals(st: &AppState) {
+    if !st.get_add_busy() {
+        st.set_add_visible(false);
+    }
+    st.set_remove_visible(false);
+    st.set_stop_visible(false);
+    st.set_info_visible(false);
 }
 
 /// Update a list model row by row. `set_vec` would rebuild every row, and a rebuilt row loses its
@@ -35,13 +60,11 @@ fn sync<T: Clone + PartialEq + 'static>(m: &VecModel<T>, new: Vec<T>) {
     }
 }
 
-fn pending(a: &Account) -> usize {
-    a.transfers.iter().filter(|t| t.kind != Kind::Downloading).count()
-}
-
-fn apply(ui: &AppWindow, accounts: Vec<Account>) {
+fn apply(ui: &AppWindow, snap: Snapshot) {
     let st = ui.global::<AppState>();
-    let rows: Vec<AccountRow> = accounts
+    st.set_conf_error(snap.conf_error.into());
+    let rows: Vec<AccountRow> = snap
+        .accounts
         .iter()
         .map(|a| AccountRow {
             name: a.name.as_str().into(),
@@ -54,11 +77,11 @@ fn apply(ui: &AppWindow, accounts: Vec<Account>) {
                 Sys::Failed => Health::Failed,
             },
             detail: a.detail.as_str().into(),
-            queued: pending(a) as i32,
+            queued: a.queued.map(|q| q as i32).unwrap_or(-1),
         })
         .collect();
     let mut transfers: Vec<(u8, TransferRow)> = Vec::new();
-    for a in &accounts {
+    for a in &snap.accounts {
         for t in &a.transfers {
             let frac = if t.size > 0 { (t.bytes as f32 / t.size as f32).clamp(0.0, 1.0) } else { 0.0 };
             let (order, kind, progress, detail) = match t.kind {
@@ -73,8 +96,14 @@ fn apply(ui: &AppWindow, accounts: Vec<Account>) {
         }
     }
     transfers.sort_by_key(|(o, _)| *o);
-    st.set_summary_queued(accounts.iter().map(pending).sum::<usize>().to_string().into());
-    QUEUES.with(|q| *q.borrow_mut() = accounts.iter().map(|a| (a.name.clone(), pending(a))).collect());
+    let known_sum: usize = snap.accounts.iter().filter_map(|a| a.queued).sum();
+    let any_unknown = snap.accounts.iter().any(|a| a.queued.is_none());
+    let summary = match (known_sum, any_unknown) {
+        (0, true) => "?".to_string(),
+        (n, true) => format!("{n}+"),
+        (n, false) => n.to_string(),
+    };
+    st.set_summary_queued(summary.into());
     MODELS.with(|m| {
         if let Some((am, tm)) = m.borrow().as_ref() {
             sync(am, rows);
@@ -83,12 +112,14 @@ fn apply(ui: &AppWindow, accounts: Vec<Account>) {
     });
 }
 
-fn stop_in_background(w: &slint::Weak<AppWindow>, name: String) {
+fn stop_in_background(w: &slint::Weak<AppWindow>, name: String, guard: BusyGuard, wake: mpsc::Sender<PollWake>) {
     let w = w.clone();
     std::thread::spawn(move || {
+        let _guard = guard;
         if let Err(e) = systemd::disable_now(&name) {
             show_message(&w, "Nie udało się zatrzymać usługi", e);
         }
+        let _ = wake.send(PollWake::Refresh);
     });
 }
 
@@ -124,12 +155,15 @@ fn main() -> Result<(), slint::PlatformError> {
         st.on_info_open(move || {
             let ui = w.upgrade().unwrap();
             let st = ui.global::<AppState>();
+            close_modals(&st);
             st.set_unit_version(
-                match systemd::installed_version() {
-                    None => "jeszcze nie zainstalowany (instaluje się przy dodaniu pierwszego konta)".to_string(),
-                    Some(Some(v)) if v == systemd::APP_VERSION => format!("{v} (aktualny)"),
-                    Some(Some(v)) => format!("{v} (inny niż aplikacja; zostanie podmieniony przy następnym dodaniu lub uruchomieniu konta, stara kopia trafi do .bak)"),
-                    Some(None) => "bez numeru wersji (zostanie podmieniony przy następnym dodaniu lub uruchomieniu konta, stara kopia trafi do .bak)".to_string(),
+                match systemd::installed_status() {
+                    TemplateStatus::Missing => "jeszcze nie zainstalowany (instaluje się przy dodaniu pierwszego konta)".to_string(),
+                    TemplateStatus::Symlink(Some(v)) => format!("{v} (dowiązanie symboliczne — aplikacja go nie modyfikuje)"),
+                    TemplateStatus::Symlink(None) => "dowiązanie symboliczne — aplikacja go nie modyfikuje".to_string(),
+                    TemplateStatus::Installed(Some(v)) if v == systemd::APP_VERSION => format!("{v} (aktualny)"),
+                    TemplateStatus::Installed(Some(v)) => format!("{v} (inny niż aplikacja; zostanie podmieniony przy następnym dodaniu lub uruchomieniu konta, stara kopia trafi do .bak)"),
+                    TemplateStatus::Installed(None) => "bez numeru wersji (zostanie podmieniony przy następnym dodaniu lub uruchomieniu konta, stara kopia trafi do .bak)".to_string(),
                 }
                 .into(),
             );
@@ -140,6 +174,8 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let cancel = Arc::new(AtomicBool::new(false));
     let login_running = Arc::new(AtomicBool::new(false));
+    let action_busy = Arc::new(AtomicBool::new(false));
+    let (wake_tx, wake_rx) = mpsc::channel::<PollWake>();
 
     // --- add / re-login -------------------------------------------------------------
     {
@@ -147,6 +183,7 @@ fn main() -> Result<(), slint::PlatformError> {
         st.on_add_open(move || {
             let ui = w.upgrade().unwrap();
             let st = ui.global::<AppState>();
+            close_modals(&st);
             let (id, secret) = conf::existing_client(&conf::read()).unwrap_or_default();
             st.set_add_title("Dodaj konto Google".into());
             st.set_add_name("".into());
@@ -160,14 +197,20 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let w = ui.as_weak();
-        let (cancel, login_running) = (cancel.clone(), login_running.clone());
+        let (cancel, login_running, wake) = (cancel.clone(), login_running.clone(), wake_tx.clone());
         st.on_add_submit(move || {
             let ui = w.upgrade().unwrap();
             let st = ui.global::<AppState>();
-            let name = st.get_add_name().to_string();
+            let name = st.get_add_name().trim().to_string();
             let locked = st.get_add_name_locked();
-            let (id, secret) = (st.get_add_client_id().to_string(), st.get_add_client_secret().to_string());
-            let text = conf::read();
+            let (id, secret) = (st.get_add_client_id().trim().to_string(), st.get_add_client_secret().trim().to_string());
+            let text = match conf::read_checked() {
+                Ok(t) => t,
+                Err(e) => {
+                    st.set_add_error(e.into());
+                    return;
+                }
+            };
             let err = if !conf::valid_name(&name) {
                 Some("Nazwa: 1–32 znaków, zaczyna się od litery lub cyfry, dalej litery, cyfry, _ lub -.")
             } else if !locked && conf::exists(&text, &name) {
@@ -181,14 +224,16 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.set_add_error(e.into());
                 return;
             }
+            let Some(guard) = try_acquire(&login_running) else { return };
+            st.set_add_name(name.as_str().into());
             st.set_add_error("".into());
             st.set_add_busy(true);
             st.set_add_url("".into());
             st.set_add_status("Otwieram przeglądarkę — zaloguj się na konto Google i zezwól na dostęp…".into());
             cancel.store(false, Ordering::SeqCst);
-            let (w, cancel, login_running) = (w.clone(), cancel.clone(), login_running.clone());
-            login_running.store(true, Ordering::SeqCst);
+            let (w, cancel, wake) = (w.clone(), cancel.clone(), wake.clone());
             std::thread::spawn(move || {
+                let _guard = guard;
                 let result = {
                     let w2 = w.clone();
                     let on_url = move |url: String| {
@@ -197,7 +242,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     actions::add_account(&name, (!locked).then_some((id, secret)), on_url, &cancel)
                 };
                 let was_cancelled = cancel.load(Ordering::SeqCst);
-                login_running.store(false, Ordering::SeqCst);
+                let _ = wake.send(if locked { PollWake::InvalidateEmail(name) } else { PollWake::Refresh });
                 let _ = w.upgrade_in_event_loop(move |ui| {
                     let st = ui.global::<AppState>();
                     st.set_add_busy(false);
@@ -228,6 +273,7 @@ fn main() -> Result<(), slint::PlatformError> {
         st.on_reconnect(move |name| {
             let ui = w.upgrade().unwrap();
             let st = ui.global::<AppState>();
+            close_modals(&st);
             st.set_add_title(format!("Zaloguj ponownie: {name}").into());
             st.set_add_name(name);
             st.set_add_name_locked(true);
@@ -240,31 +286,45 @@ fn main() -> Result<(), slint::PlatformError> {
     // --- start / open ---------------------------------------------------------------
     {
         let w = ui.as_weak();
+        let (busy, wake) = (action_busy.clone(), wake_tx.clone());
         st.on_start(move |name| {
-            let (w, name) = (w.clone(), name.to_string());
+            let Some(guard) = try_acquire(&busy) else { return };
+            let (w, name, wake) = (w.clone(), name.to_string(), wake.clone());
             std::thread::spawn(move || {
+                let _guard = guard;
                 if let Err(e) = systemd::start(&name) {
                     show_message(&w, "Nie udało się uruchomić usługi", e);
                 }
+                let _ = wake.send(PollWake::Refresh);
             });
         });
     }
     {
         let w = ui.as_weak();
+        let (busy, wake) = (action_busy.clone(), wake_tx.clone());
         st.on_stop(move |name| {
-            let (w, name) = (w.clone(), name.to_string());
+            let Some(guard) = try_acquire(&busy) else { return };
+            let (w, name, wake) = (w.clone(), name.to_string(), wake.clone());
             std::thread::spawn(move || {
                 // Asked at click time, not taken from the last poll: the answer is current, and it also covers
                 // starting/failed accounts (cache scan) and the case where rclone does not answer (-1).
-                let queued = match actions::pending_uploads(&name) {
-                    actions::Pending::Files(0) => return stop_in_background(&w, name),
-                    actions::Pending::Files(n) => n as i32,
-                    actions::Pending::Unknown(_) => -1,
+                let warning = match actions::pending_uploads(&name) {
+                    actions::Pending::Files(0) => return stop_in_background(&w, name, guard, wake),
+                    actions::Pending::Files(n) => format!(
+                        "{}. Zatrzymanie nie kończy wysyłania: niewysłane pliki zostaną wysłane dopiero po ponownym uruchomieniu usługi (przyciskiem Uruchom). Usługa nie wystartuje sama po zalogowaniu, dopóki jej nie uruchomisz.",
+                        actions::polish_waiting(n)
+                    ),
+                    actions::Pending::Unknown(_) => {
+                        "Nie mogę sprawdzić, czy są pliki czekające na wysłanie. Zatrzymanie nie kończy wysyłania: niewysłane pliki zostaną wysłane dopiero po ponownym uruchomieniu usługi (przyciskiem Uruchom). Usługa nie wystartuje sama po zalogowaniu, dopóki jej nie uruchomisz."
+                            .into()
+                    }
                 };
+                drop(guard);
                 let _ = w.upgrade_in_event_loop(move |ui| {
                     let st = ui.global::<AppState>();
+                    close_modals(&st);
                     st.set_stop_name(name.into());
-                    st.set_stop_queued(queued);
+                    st.set_stop_warning(warning.into());
                     st.set_stop_visible(true);
                 });
             });
@@ -276,19 +336,26 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let w = ui.as_weak();
+        let (busy, wake) = (action_busy.clone(), wake_tx.clone());
         st.on_stop_confirm(move || {
+            let Some(guard) = try_acquire(&busy) else { return };
             let ui = w.upgrade().unwrap();
             let st = ui.global::<AppState>();
             st.set_stop_visible(false);
-            stop_in_background(&w, st.get_stop_name().to_string());
+            stop_in_background(&w, st.get_stop_name().to_string(), guard, wake.clone());
         });
     }
     {
         let w = ui.as_weak();
         st.on_copy_diagnosis(move |name| {
-            let ui = w.upgrade().unwrap();
-            ui.global::<AppState>().set_clip_text(diag::prompt(&name).into());
-            ui.invoke_copy_clip();
+            let (w, name) = (w.clone(), name.to_string());
+            std::thread::spawn(move || {
+                let text = diag::prompt(&name);
+                let _ = w.upgrade_in_event_loop(move |ui| {
+                    ui.global::<AppState>().set_clip_text(text.into());
+                    ui.invoke_copy_clip();
+                });
+            });
         });
     }
     st.on_open_folder(|name| xdg_open(&systemd::mount_dir(&name).to_string_lossy()));
@@ -297,13 +364,36 @@ fn main() -> Result<(), slint::PlatformError> {
     // --- remove ---------------------------------------------------------------------
     {
         let w = ui.as_weak();
+        let busy = action_busy.clone();
         st.on_remove_ask(move |name| {
-            let ui = w.upgrade().unwrap();
-            let st = ui.global::<AppState>();
-            let queued = QUEUES.with(|q| q.borrow().iter().find(|(n, _)| n.as_str() == name.as_str()).map(|e| e.1).unwrap_or(0));
-            st.set_remove_name(name);
-            st.set_remove_queued(queued as i32);
-            st.set_remove_visible(true);
+            let Some(guard) = try_acquire(&busy) else { return };
+            let (w, name) = (w.clone(), name.to_string());
+            std::thread::spawn(move || {
+                let _guard = guard;
+                // Asked live (covering active RC and stopped/failed cache scan); remove_account re-checks again.
+                let (queued, warning) = match actions::pending_uploads(&name) {
+                    actions::Pending::Files(0) => (0, String::new()),
+                    actions::Pending::Files(n) => (
+                        n as i32,
+                        format!(
+                            "Nie można teraz usunąć konta: {} na Dysk. Zatrzymanie usługi nie kończy wysyłania, a po usunięciu konta te pliki nigdy nie trafiłyby na Dysk. Poczekaj, aż kolejka się opróżni.",
+                            actions::polish_waiting(n)
+                        ),
+                    ),
+                    actions::Pending::Unknown(e) => (
+                        -1,
+                        format!("Nie można teraz usunąć konta: nie udało się sprawdzić kolejki wysyłania ({e})."),
+                    ),
+                };
+                let _ = w.upgrade_in_event_loop(move |ui| {
+                    let st = ui.global::<AppState>();
+                    close_modals(&st);
+                    st.set_remove_name(name.into());
+                    st.set_remove_queued(queued);
+                    st.set_remove_warning(warning.into());
+                    st.set_remove_visible(true);
+                });
+            });
         });
     }
     {
@@ -312,16 +402,20 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let w = ui.as_weak();
+        let (busy, wake) = (action_busy.clone(), wake_tx.clone());
         st.on_remove_confirm(move || {
+            let Some(guard) = try_acquire(&busy) else { return };
             let ui = w.upgrade().unwrap();
             let st = ui.global::<AppState>();
             let name = st.get_remove_name().to_string();
             st.set_remove_visible(false);
-            let w = w.clone();
+            let (w, wake) = (w.clone(), wake.clone());
             std::thread::spawn(move || {
+                let _guard = guard;
                 if let Err(e) = actions::remove_account(&name) {
                     show_message(&w, "Nie udało się usunąć konta", e);
                 }
+                let _ = wake.send(PollWake::Refresh);
             });
         });
     }
@@ -335,11 +429,25 @@ fn main() -> Result<(), slint::PlatformError> {
     std::thread::spawn(move || {
         let mut collector = Collector::default();
         loop {
-            let accounts = collector.collect();
-            if w.upgrade_in_event_loop(move |ui| apply(&ui, accounts)).is_err() {
+            let snap = collector.collect();
+            if w.upgrade_in_event_loop(move |ui| apply(&ui, snap)).is_err() {
                 break;
             }
-            std::thread::sleep(Duration::from_secs(2));
+            match wake_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(first) => {
+                    collector.invalidate_transient();
+                    if let PollWake::InvalidateEmail(name) = first {
+                        collector.invalidate_email(&name);
+                    }
+                    while let Ok(msg) = wake_rx.try_recv() {
+                        if let PollWake::InvalidateEmail(name) = msg {
+                            collector.invalidate_email(&name);
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         }
     });
 

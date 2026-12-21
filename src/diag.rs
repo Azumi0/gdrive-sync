@@ -10,7 +10,7 @@ pub fn build(account: &str, log: &[String]) -> String {
         "Zdiagnozuj konto Google Drive \"{account}\": mount rclone jako usługa systemd użytkownika jest w stanie \"błąd\".\n\
 \n\
 Usługa: {unit}\n\
-Szablon usługi: ~/.config/systemd/user/rclone-gdrive@.service\n\
+Szablon usługi: {template}\n\
 Punkt montowania: {mount}\n\
 Konfiguracja rclone: {conf} (sekcja [{account}]; nie wypisuj tokenów ani client_secret)\n\
 Socket sterowania rclone: {sock}\n\
@@ -24,6 +24,7 @@ Ostatnie linie logu:\n\
 {log}\n\
 \n\
 Znajdź przyczynę (np. wygasły token invalid_grant, martwy punkt montowania, brak sieci, zła konfiguracja) i zaproponuj poprawkę. Najpierw tylko czytaj; zmiany uzgodnij ze mną.",
+        template = systemd::template_dir().join("rclone-gdrive@.service").display(),
         mount = systemd::mount_dir(account).display(),
         conf = conf::conf_path().display(),
         sock = rc::socket_path(account).display(),

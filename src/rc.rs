@@ -9,10 +9,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub fn socket_path(account: &str) -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| {
-        let uid = std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
-        PathBuf::from(format!("/run/user/{uid}"))
-    });
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let uid = std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
+            PathBuf::from(format!("/run/user/{uid}"))
+        });
     dir.join(format!("rclone-gdrive-{account}.sock"))
 }
 
@@ -58,8 +61,8 @@ fn dechunk(mut b: &[u8]) -> io::Result<Vec<u8>> {
         if size == 0 {
             return Ok(out);
         }
-        if b.len() < size + 2 {
-            return Err(bad("short chunk"));
+        if b.len().saturating_sub(2) < size || &b[size..size + 2] != b"\r\n" {
+            return Err(bad("short or malformed chunk"));
         }
         out.extend_from_slice(&b[..size]);
         b = &b[size + 2..];
@@ -162,5 +165,13 @@ mod tests {
     #[test]
     fn empty_replies_give_no_transfers() {
         assert!(parse_transfers(&json!({"queue": []}), &json!({})).is_empty());
+    }
+
+    #[test]
+    fn malformed_chunks_do_not_overflow_or_accept_bad_trailer() {
+        let overflow = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabcd\r\n0\r\n\r\n";
+        assert!(parse_response(overflow).is_err());
+        let bad_crlf = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n";
+        assert!(parse_response(bad_crlf).is_err());
     }
 }

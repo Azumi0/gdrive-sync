@@ -1,4 +1,4 @@
-import { Button, LineEdit } from "std-widgets.slint";
+import { Button, LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { AppState } from "state.slint";
 
@@ -9,7 +9,7 @@ component Modal inherits Rectangle {
     TouchArea { }
     card := Rectangle {
         width: min(root.card-width, root.width - 2 * Theme.space-xl);
-        height: content.preferred-height;
+        height: min(content.preferred-height, root.height - 2 * Theme.space-xl);
         background: Theme.surface-raised;
         border-radius: Theme.radius-m;
         border-width: 1px;
@@ -50,7 +50,7 @@ export component AddDialog inherits Modal {
     }
     if !AppState.add-busy : VerticalLayout {
         spacing: Theme.space-m;
-        Text {
+        if !AppState.add-name-locked : Text {
             text: "Dysk Google podłączasz własnym klientem OAuth (typ „Aplikacja komputerowa”, zakres „drive”). Jak go utworzyć: sekcja „Klient OAuth” w README.";
             wrap: word-wrap;
             color: Theme.text-muted;
@@ -130,8 +130,8 @@ export component RemoveDialog inherits Modal {
         font-weight: 600;
         color: Theme.text;
     }
-    if AppState.remove-queued > 0 : Text {
-        text: "Nie można teraz usunąć konta: \{AppState.remove-queued} plików czeka na wysłanie na Dysk. Zatrzymanie usługi nie kończy wysyłania, a po usunięciu konta te pliki nigdy nie trafiłyby na Dysk. Poczekaj, aż kolejka się opróżni.";
+    if AppState.remove-queued != 0 : Text {
+        text: AppState.remove-warning;
         wrap: word-wrap;
         color: Theme.warning;
     }
@@ -164,7 +164,7 @@ export component StopDialog inherits Modal {
         color: Theme.text;
     }
     Text {
-        text: (AppState.stop-queued < 0 ? "Nie mogę sprawdzić, czy są pliki czekające na wysłanie. " : "\{AppState.stop-queued} plików czeka na wysłanie. ") + "Zatrzymanie nie kończy wysyłania: niewysłane pliki zostaną wysłane dopiero po ponownym uruchomieniu usługi (przyciskiem Uruchom). Usługa nie wystartuje sama po zalogowaniu, dopóki jej nie uruchomisz.";
+        text: AppState.stop-warning;
         wrap: word-wrap;
         color: Theme.warning;
     }
@@ -224,10 +224,14 @@ export component MessageDialog inherits Modal {
         font-weight: 600;
         color: Theme.text;
     }
-    Text {
-        text: AppState.message-text;
-        wrap: word-wrap;
-        color: Theme.text-muted;
+    ScrollView {
+        preferred-height: min(msg-text.preferred-height + 4px, 320px);
+        msg-text := Text {
+            width: parent.visible-width;
+            text: AppState.message-text;
+            wrap: word-wrap;
+            color: Theme.text-muted;
+        }
     }
     HorizontalLayout {
         alignment: end;

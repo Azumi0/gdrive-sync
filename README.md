@@ -52,7 +52,7 @@ Kolejka wysyłania:
 
 Tylko te, które sama dodała (sekcja w `rclone.conf` ze znacznikiem `gdrive_sync = true`). Twoje własne remote'y Google Drive w `rclone.conf` są ignorowane: nie pojawiają się na liście i nie da się ich z okna usunąć.
 
-Konto utworzone wcześniej (starszą wersją aplikacji albo ręcznie) wpuścisz do okna tak: `rclone config update NAZWA gdrive_sync true --non-interactive` (nie zmienia usługi; `./install.sh NAZWA` robi to samo i dodatkowo ją włącza).
+Konto utworzone wcześniej (starszą wersją aplikacji albo ręcznie) wpuścisz do okna tak: `rclone config update NAZWA gdrive_sync true --non-interactive >/dev/null` (nie zmienia usługi; `./install.sh NAZWA` robi to samo i dodatkowo ją włącza).
 
 ## Bez okna (tylko terminal)
 
@@ -70,7 +70,7 @@ Przed startem usługa odmontowuje martwy punkt montowania i usuwa stary socket p
 
 ## Bezpieczeństwo
 
-- `rclone.conf` zawiera client secret i token (refresh token) jawnym tekstem, z prawami `600`. Każdy proces działający na Twoim koncie może go odczytać, więc ma pełny dostęp do Dysku (zakres `drive`).
+- `rclone.conf` zawiera client secret i token (refresh token) jawnym tekstem, z prawami `600`. Każdy proces działający na Twoim koncie może go odczytać, więc ma pełny dostęp do Dysku (zakres `drive`). Zaszyfrowany plik `rclone.conf` (`RCLONE_ENCRYPT_V0:`) nie jest obsługiwany — aplikacja zgłasza błąd zamiast dopisywać do niego jawny tekst.
 - Aplikacja zapisuje client secret bezpośrednio do pliku, a nie przez argumenty polecenia, żeby nie był widoczny w `ps`.
 - Socket sterowania rclone działa bez uwierzytelniania, ale tylko w `$XDG_RUNTIME_DIR` (`0700`). Nigdy nie zamieniaj go na adres TCP: kto go zobaczy, może zarządzać plikami na Dysku.
 - Aplikacja nie ma telemetrii ani aktualizacji i łączy się tylko z rclone/systemd na tym komputerze (rclone rozmawia z Google).

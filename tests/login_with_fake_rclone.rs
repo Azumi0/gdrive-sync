@@ -9,10 +9,18 @@ use std::sync::{Arc, Mutex};
 const FAKE: &str = r#"#!/bin/bash
 printf 'Use web browser?\ny/n> '
 read -t 5 answer || exit 3
+echo 'NOTICE: Make sure your Redirect URL is set to "http://127.0.0.1:53682/" in your custom config.' >&2
 echo "NOTICE: go to http://127.0.0.1:53682/auth?state=abc" >&2
 case "$FAKE_MODE" in
   ok) printf '[acc]\ntype = drive\ntoken = {"a":1}\n' > "$RCLONE_CONFIG" ;;
   fail) echo "Failed to configure token: access_denied" >&2; exit 1 ;;
+  fail_utf8_no_nl)
+    for i in $(seq 1 40); do
+      printf 'zażółć gęślą jaźń %02d\n' "$i" >&2
+    done
+    printf 'końcowy_błąd_bez_nowej_linii' >&2
+    exit 1
+    ;;
   hang) exec sleep 30 ;;
 esac
 "#;
@@ -40,8 +48,19 @@ fn authorize_reports_token_failure_and_cancel() {
 
     let (r, urls) = run("ok", &AtomicBool::new(false));
     assert!(r.is_ok(), "{r:?}");
+    // Redirect URL reminder must be ignored; only the real /auth? link is reported.
     assert_eq!(urls, vec!["http://127.0.0.1:53682/auth?state=abc"]);
     assert!(conf::has_token(&conf::read(), "acc"));
+
+    // Re-login failure when an old expired token already exists in rclone.conf MUST still fail!
+    let (r, _) = run("fail", &AtomicBool::new(false));
+    let e = r.unwrap_err();
+    assert!(e.contains("access_denied"), "{e}");
+
+    // Long multi-byte UTF-8 stderr without trailing newline must not panic and must preserve the final chunk.
+    let (r, _) = run("fail_utf8_no_nl", &AtomicBool::new(false));
+    let e = r.unwrap_err();
+    assert!(e.contains("końcowy_błąd_bez_nowej_linii"), "{e}");
 
     std::fs::write(&conf_file, "[acc]\ntype = drive\n").unwrap();
     let (r, _) = run("fail", &AtomicBool::new(false));
