@@ -1,4 +1,4 @@
-use gdrive_sync::actions::{self, AddOutcome, Pending};
+use gdrive_sync::actions::{self, AddOutcome, Login, Pending};
 use gdrive_sync::collect::{Collector, Health as Sys, Snapshot, human_size};
 use gdrive_sync::rc::Kind;
 use gdrive_sync::systemd::TemplateStatus;
@@ -258,6 +258,9 @@ fn main() -> Result<(), slint::PlatformError> {
             st.set_add_name_locked(false);
             st.set_add_client_id(id.into());
             st.set_add_client_secret(secret.into());
+            st.set_add_has_global(settings::load().is_some());
+            st.set_add_own_client(false);
+            st.set_add_warning("".into());
             st.set_add_error("".into());
             st.set_add_busy(false);
             st.set_add_visible(true);
@@ -272,6 +275,18 @@ fn main() -> Result<(), slint::PlatformError> {
             let name = st.get_add_name().trim().to_string();
             let locked = st.get_add_name_locked();
             let (id, secret) = (st.get_add_client_id().trim().to_string(), st.get_add_client_secret().trim().to_string());
+            let form = |own| conf::Client { id: id.clone(), secret: secret.clone(), own };
+            let global = |(id, secret): (String, String)| conf::Client { id, secret, own: false };
+            // Without a global key the form's key is used (the first account's then becomes global), and a re-login keeps
+            // the account's key, as before Settings existed.
+            let login = match (locked, settings::load(), st.get_add_own_client()) {
+                (false, None, _) => Login::New(form(false)),
+                (false, Some(g), false) => Login::New(global(g)),
+                (false, Some(_), true) => Login::New(form(true)),
+                (true, None, _) => Login::Again(None),
+                (true, Some(g), false) => Login::Again(Some(global(g))),
+                (true, Some(_), true) => Login::Again(Some(form(true))),
+            };
             let text = match conf::read_checked() {
                 Ok(t) => t,
                 Err(e) => {
@@ -279,11 +294,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     return;
                 }
             };
+            let bad_cred = matches!(&login, Login::New(c) | Login::Again(Some(c)) if !(conf::valid_cred(&c.id) && conf::valid_cred(&c.secret)));
             let err = if !conf::valid_name(&name) {
                 Some("Nazwa: 1–32 znaków, zaczyna się od litery lub cyfry, dalej litery, cyfry, _ lub -.")
             } else if !locked && conf::exists(&text, &name) {
                 Some("Konto o takiej nazwie już istnieje w rclone.")
-            } else if !locked && !(conf::valid_cred(&id) && conf::valid_cred(&secret)) {
+            } else if bad_cred {
                 Some("Client ID i Client secret są wymagane (bez spacji).")
             } else {
                 None
@@ -291,6 +307,15 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(e) = err {
                 st.set_add_error(e.into());
                 return;
+            }
+            // Switching the key restarts the mount: say so once, and go on at the second click.
+            if let Login::Again(Some(c)) = &login {
+                let switches = conf::account_client(&text, &name).is_some_and(|cur| cur != *c);
+                if switches && st.get_add_warning().is_empty() {
+                    st.set_add_error("".into());
+                    st.set_add_warning(format!("Zmiana klucza OAuth: po zalogowaniu usługa {name} zostanie zrestartowana, a pliki otwarte w ~/GoogleDrive/{name} zostaną zamknięte. Niewysłane pliki wyślą się po restarcie.").into());
+                    return;
+                }
             }
             // Also held by a removal, so a re-login can never restart a mount that is being removed.
             let Some(guard) = try_acquire(&login_running) else {
@@ -311,7 +336,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let on_url = move |url: String| {
                         let _ = w2.upgrade_in_event_loop(move |ui| ui.global::<AppState>().set_add_url(url.into()));
                     };
-                    actions::add_account(&name, if locked { actions::Login::Again(None) } else { actions::Login::New(conf::Client { id, secret, own: false }) }, on_url, &cancel)
+                    actions::add_account(&name, login, on_url, &cancel)
                 };
                 let was_cancelled = cancel.load(Ordering::SeqCst);
                 let _ = wake.send(());
@@ -373,6 +398,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             }
             close_modals(&st);
+            let current = conf::account_client(&conf::read(), &name);
+            st.set_add_has_global(settings::load().is_some());
+            st.set_add_own_client(current.as_ref().is_some_and(|c| c.own));
+            let (id, secret) = current.map(|c| (c.id, c.secret)).unwrap_or_default();
+            st.set_add_client_id(id.into());
+            st.set_add_client_secret(secret.into());
+            st.set_add_warning("".into());
             st.set_add_title(format!("Zaloguj ponownie: {name}").into());
             st.set_add_name(name);
             st.set_add_name_locked(true);

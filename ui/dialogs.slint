@@ -1,4 +1,4 @@
-import { Button, LineEdit, ScrollView } from "std-widgets.slint";
+import { Button, CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { AppState } from "state.slint";
 
@@ -64,7 +64,7 @@ export component AddDialog inherits Modal {
     }
     if !AppState.add-busy : VerticalLayout {
         spacing: Theme.space-m;
-        if !AppState.add-name-locked : Text {
+        if !AppState.add-name-locked && !AppState.add-has-global : Text {
             text: "Dysk Google podłączasz własnym klientem OAuth (typ „Aplikacja komputerowa”, zakres „drive”). Jak go utworzyć: sekcja „Klient OAuth” w README.";
             wrap: word-wrap;
             color: Theme.text-muted;
@@ -76,12 +76,16 @@ export component AddDialog inherits Modal {
             value <=> AppState.add-name;
             enabled: !AppState.add-name-locked;
         }
-        if !AppState.add-name-locked : Field {
+        if AppState.add-has-global : CheckBox {
+            text: "Własny klucz dla tego konta";
+            checked <=> AppState.add-own-client;
+        }
+        if (AppState.add-has-global ? AppState.add-own-client : !AppState.add-name-locked) : Field {
             label: "Client ID";
             placeholder: "123-abc.apps.googleusercontent.com";
             value <=> AppState.add-client-id;
         }
-        if !AppState.add-name-locked : Field {
+        if (AppState.add-has-global ? AppState.add-own-client : !AppState.add-name-locked) : Field {
             label: "Client secret";
             secret: true;
             value <=> AppState.add-client-secret;
@@ -90,6 +94,12 @@ export component AddDialog inherits Modal {
             text: AppState.add-error;
             wrap: word-wrap;
             color: Theme.error;
+            font-size: Theme.font-small;
+        }
+        if AppState.add-warning != "" : Text {
+            text: AppState.add-warning;
+            wrap: word-wrap;
+            color: Theme.warning;
             font-size: Theme.font-small;
         }
     }
@@ -130,7 +140,7 @@ export component AddDialog inherits Modal {
             clicked => { AppState.add-cancel(); }
         }
         if !AppState.add-busy : Button {
-            text: "Zaloguj w przeglądarce";
+            text: AppState.add-warning != "" ? "Zmień klucz i zaloguj" : "Zaloguj w przeglądarce";
             primary: true;
             clicked => { AppState.add-submit(); }
         }
