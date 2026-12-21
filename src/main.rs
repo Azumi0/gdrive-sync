@@ -2,7 +2,7 @@ use gdrive_sync::actions::{self, AddOutcome, Pending};
 use gdrive_sync::collect::{Collector, Health as Sys, Snapshot, human_size};
 use gdrive_sync::rc::Kind;
 use gdrive_sync::systemd::TemplateStatus;
-use gdrive_sync::{conf, diag, systemd};
+use gdrive_sync::{conf, diag, settings, systemd};
 use slint::{ComponentHandle, Model, VecModel};
 use std::cell::RefCell;
 use std::process::Command;
@@ -47,7 +47,7 @@ fn try_acquire_action(flag: &Arc<AtomicBool>, ui: &AppWindow) -> Option<BusyGuar
 }
 
 fn any_modal_open(st: &AppState) -> bool {
-    st.get_add_visible() || st.get_remove_visible() || st.get_stop_visible() || st.get_info_visible() || st.get_message_visible()
+    st.get_add_visible() || st.get_remove_visible() || st.get_stop_visible() || st.get_info_visible() || st.get_message_visible() || st.get_settings_visible()
 }
 
 fn close_modals(st: &AppState) {
@@ -57,6 +57,7 @@ fn close_modals(st: &AppState) {
     st.set_remove_visible(false);
     st.set_stop_visible(false);
     st.set_info_visible(false);
+    st.set_settings_visible(false);
 }
 
 /// Update a list model row by row. `set_vec` would rebuild every row, and a rebuilt row loses its
@@ -202,6 +203,44 @@ fn main() -> Result<(), slint::PlatformError> {
     let login_running = Arc::new(AtomicBool::new(false));
     let action_busy = Arc::new(AtomicBool::new(false));
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
+
+    // --- settings: the global OAuth client -------------------------------------------
+    {
+        let w = ui.as_weak();
+        st.on_settings_open(move || {
+            let ui = w.upgrade().unwrap();
+            let st = ui.global::<AppState>();
+            if st.get_add_busy() {
+                return;
+            }
+            close_modals(&st);
+            let (id, secret) = settings::load().or_else(|| conf::existing_client(&conf::read())).unwrap_or_default();
+            st.set_settings_client_id(id.into());
+            st.set_settings_client_secret(secret.into());
+            st.set_settings_error("".into());
+            st.set_settings_visible(true);
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let wake = wake_tx.clone();
+        st.on_settings_save(move || {
+            let ui = w.upgrade().unwrap();
+            let st = ui.global::<AppState>();
+            let (id, secret) = (st.get_settings_client_id().trim().to_string(), st.get_settings_client_secret().trim().to_string());
+            match settings::save(&id, &secret) {
+                Ok(()) => {
+                    st.set_settings_visible(false);
+                    let _ = wake.send(()); // re-poll now, so accounts on the old key say so at once
+                }
+                Err(e) => st.set_settings_error(e.into()),
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        st.on_settings_cancel(move || w.upgrade().unwrap().global::<AppState>().set_settings_visible(false));
+    }
 
     // --- add / re-login -------------------------------------------------------------
     {

@@ -234,6 +234,52 @@ export component InfoDialog inherits Modal {
     }
 }
 
+export component SettingsDialog inherits Modal {
+    card-width: 520px;
+    escape => { AppState.settings-cancel(); }
+    Text {
+        text: "Ustawienia";
+        font-size: Theme.font-heading;
+        font-weight: 600;
+        color: Theme.text;
+    }
+    Text {
+        text: "Klucz globalny (klient OAuth) dostają nowe konta. Jego zmiana nie przełącza istniejących kont: konta na kluczu globalnym przełączysz przyciskiem „Zaloguj ponownie”. Jak utworzyć klucz: sekcja „Klient OAuth” w README.";
+        wrap: word-wrap;
+        color: Theme.text-muted;
+        font-size: Theme.font-small;
+    }
+    Field {
+        label: "Client ID";
+        placeholder: "123-abc.apps.googleusercontent.com";
+        value <=> AppState.settings-client-id;
+    }
+    Field {
+        label: "Client secret";
+        secret: true;
+        value <=> AppState.settings-client-secret;
+    }
+    if AppState.settings-error != "" : Text {
+        text: AppState.settings-error;
+        wrap: word-wrap;
+        color: Theme.error;
+        font-size: Theme.font-small;
+    }
+    HorizontalLayout {
+        spacing: Theme.space-s;
+        alignment: end;
+        Button {
+            text: "Anuluj";
+            clicked => { AppState.settings-cancel(); }
+        }
+        Button {
+            text: "Zapisz";
+            primary: true;
+            clicked => { AppState.settings-save(); }
+        }
+    }
+}
+
 export component MessageDialog inherits Modal {
     escape => { AppState.message-close(); }
     Text {

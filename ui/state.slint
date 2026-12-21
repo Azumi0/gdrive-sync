@@ -49,6 +49,15 @@ export global AppState {
     in property <string> stop-name;
     in property <string> stop-warning;
 
+    // settings dialog: the global OAuth client
+    in property <bool> settings-visible;
+    in-out property <string> settings-client-id;
+    in-out property <string> settings-client-secret;
+    in property <string> settings-error;
+    callback settings-open();
+    callback settings-save();
+    callback settings-cancel();
+
     // about / info dialog
     in-out property <bool> info-visible;
     in property <string> app-name;
