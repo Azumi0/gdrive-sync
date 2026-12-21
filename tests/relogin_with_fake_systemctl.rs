@@ -1,12 +1,16 @@
 //! `actions::add_account` against a fake `rclone` and a fake `systemctl` on PATH: which systemctl calls a login
 //! makes, and whether a re-login reports that the mount kept running on the previous login.
 //! One test function: it changes PATH, HOME, XDG_CONFIG_HOME and RCLONE_CONFIG for the whole process.
+//! Its blocks run in order and share state (rclone.conf, the FAKE_* variables): each block sets what it relies on.
 
 use gdrive_sync::actions::{self, AddOutcome, Pending};
 use gdrive_sync::{conf, systemd};
 use std::os::unix::fs::PermissionsExt;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 const FAKE_RCLONE: &str = r#"#!/bin/bash
 if [ "$1" = version ]; then
@@ -25,7 +29,7 @@ case "$FAKE_MODE" in
 esac
 "#;
 
-// Logs every call; `show` reports the unit in $FAKE_ACTIVE / $FAKE_SUB, `show-environment` reports this process's HOME,
+// Logs every call; `show` reports the unit in $FAKE_ACTIVE / $FAKE_SUB (plus the lines in $FAKE_SHOW_EXTRA), `show-environment` reports this process's HOME,
 // XDG_CONFIG_HOME and RCLONE_CONFIG (or $FAKE_SERVICE_RCLONE_CONFIG / $FAKE_SERVICE_XDG_CONFIG_HOME when set),
 // `show -p UnitPath` reports the XDG unit directory (or $FAKE_UNIT_PATH when set), and fails when $FAKE_FAIL_CMD matches $2.
 const FAKE_SYSTEMCTL: &str = r#"#!/bin/bash
@@ -37,11 +41,37 @@ fi
 if [ "$2" = show ] && [ "$4" = UnitPath ]; then
   echo "${FAKE_UNIT_PATH-$XDG_CONFIG_HOME/systemd/user} /etc/systemd/user"
 elif [ "$2" = show ]; then
-  printf 'Id=rclone-gdrive@acc.service\nActiveState=%s\nSubState=%s\nNRestarts=0\n' "$FAKE_ACTIVE" "${FAKE_SUB:-x}"
+  printf 'Id=rclone-gdrive@acc.service\nActiveState=%s\nSubState=%s\nNRestarts=0\n%b' "$FAKE_ACTIVE" "${FAKE_SUB:-x}" "${FAKE_SHOW_EXTRA:-}"
 elif [ "$2" = show-environment ]; then
   printf 'HOME=%s\nXDG_CONFIG_HOME=%s\nRCLONE_CONFIG=%s\n' "$HOME" "${FAKE_SERVICE_XDG_CONFIG_HOME-$XDG_CONFIG_HOME}" "${FAKE_SERVICE_RCLONE_CONFIG-$RCLONE_CONFIG}"
 fi
 "#;
+
+/// A stand-in for the running mount's rc socket: an upload queue of one file and `vfs/stats` pointing at `cache`.
+fn serve_rc(sock: &Path, cache: Arc<Mutex<String>>) {
+    let listener = UnixListener::bind(sock).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 512];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                req.extend_from_slice(&buf[..n]);
+            }
+            let req = String::from_utf8_lossy(&req);
+            let body = if req.starts_with("POST /vfs/queue") {
+                r#"{"queue":[{"name":"a.txt","size":1,"expiry":1.0,"uploading":false}]}"#.to_string()
+            } else if req.starts_with("POST /vfs/stats") {
+                let c = cache.lock().unwrap();
+                format!(r#"{{"diskCache":{{"path":"{c}/vfs/acc{{h}}","pathMeta":"{c}/vfsMeta/acc{{h}}"}}}}"#)
+            } else {
+                "{}".to_string()
+            };
+            let _ = stream.write_all(format!("HTTP/1.0 200 OK\r\n\r\n{body}").as_bytes());
+        }
+    });
+}
 
 fn install(dir: &Path, name: &str, script: &str) {
     let p = dir.join(name);
@@ -213,4 +243,42 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     assert!(matches!(actions::pending_uploads("acc"), Pending::Unknown(_)));
     unsafe { std::env::set_var("FAKE_SUB", "auto-restart") };
     assert_eq!(actions::pending_uploads("acc"), Pending::Files(0));
+
+    // A stopped unit that keeps its cache elsewhere (--cache-dir, cache environment): the scan cannot see it.
+    unsafe {
+        std::env::set_var("FAKE_ACTIVE", "inactive");
+        std::env::set_var("FAKE_SUB", "dead");
+        std::env::set_var("FAKE_SHOW_EXTRA", "Environment=XDG_CACHE_HOME=/data\\n");
+    }
+    assert!(matches!(actions::pending_uploads("acc"), Pending::Unknown(e) if e.contains("położenie cache")));
+    unsafe { std::env::remove_var("FAKE_SHOW_EXTRA") };
+
+    // The user's own remote (no marker) is never removed, even when everything else would allow it.
+    std::fs::write(&conf_file, "[acc]\ntype = drive\ntoken = {\"a\":1}\n").unwrap();
+    assert!(actions::remove_account("acc").is_err());
+    assert!(conf::exists(&conf::read(), "acc"));
+
+    // Running mount: the live queue counts, its own cache dir is skipped, an older `{hash}` dir counts as stale,
+    // and a cache outside every scanned root is unknown.
+    let cache = d.path().join("cache/rclone");
+    let active = Arc::new(Mutex::new(cache.display().to_string()));
+    std::fs::create_dir_all(d.path().join("run")).unwrap();
+    std::fs::create_dir_all(cache.join("vfs/acc{h}")).unwrap();
+    std::fs::create_dir_all(cache.join("vfsMeta/acc{h}")).unwrap();
+    std::fs::write(cache.join("vfsMeta/acc{h}/a.txt"), "{\"Dirty\": true}").unwrap();
+    serve_rc(&d.path().join("run/rclone-gdrive-acc.sock"), active.clone());
+    unsafe {
+        std::env::set_var("FAKE_ACTIVE", "active");
+        std::env::set_var("FAKE_SUB", "running");
+    }
+    assert_eq!(actions::pending_uploads("acc"), Pending::Files(1));
+    std::fs::create_dir_all(cache.join("vfsMeta/acc{old}")).unwrap();
+    std::fs::write(cache.join("vfsMeta/acc{old}/b.txt"), "{\"Dirty\": true}").unwrap();
+    assert_eq!(actions::pending_uploads("acc"), Pending::Stale(2));
+    // Unit settings that move the cache are refused while running too, so Remove never stops and then refuses.
+    unsafe { std::env::set_var("FAKE_SHOW_EXTRA", "EnvironmentFiles=/etc/proxy.conf (ignore_errors=no)\\n") };
+    assert!(matches!(actions::pending_uploads("acc"), Pending::Unknown(e) if e.contains("położenie cache")));
+    unsafe { std::env::remove_var("FAKE_SHOW_EXTRA") };
+    *active.lock().unwrap() = "/data/rc".into();
+    assert!(matches!(actions::pending_uploads("acc"), Pending::Unknown(e) if e.contains("/data/rc")));
 }

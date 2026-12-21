@@ -351,12 +351,45 @@ pub fn pending_in_default_cache(name: &str) -> Pending {
     pending_in_other_cache_dirs(name, None)
 }
 
+/// Does `systemctl show -p ExecStart,Environment,EnvironmentFiles` say the unit keeps its cache somewhere of its own?
+/// Then the scan below would look in the wrong place and report nothing unsent.
+fn unit_moves_cache(show: &str) -> bool {
+    show.lines().any(|l| match l.split_once('=') {
+        Some(("ExecStart", v)) => v.contains("--cache-dir"),
+        Some(("Environment", v)) => v.contains("RCLONE_CACHE_DIR=") || v.contains("HOME="), // HOME= also matches XDG_CACHE_HOME=
+        Some(("EnvironmentFiles", v)) => !v.trim().is_empty(),
+        _ => false,
+    })
+}
+
+fn under_any(p: &Path, roots: &[PathBuf]) -> bool {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    roots.iter().any(|r| canon(p).starts_with(canon(r)))
+}
+
 /// Scans every cache root for `name`, optionally excluding the running mount's active `(vfs, vfsMeta)` directories.
+/// Unknown when the cache may live where the scan does not look (a custom `--cache-dir` or cache environment).
 pub fn pending_in_other_cache_dirs(name: &str, active_dirs: Option<&(PathBuf, PathBuf)>) -> Pending {
     let roots = match cache_roots().into_iter().collect::<Result<Vec<_>, _>>() {
         Ok(r) => r,
         Err(e) => return Pending::Unknown(e),
     };
+    // Checked while running too: otherwise Remove would pass its first check, stop the service, then refuse.
+    match systemd::cache_settings(name) {
+        Ok(s) if unit_moves_cache(&s) => {
+            return Pending::Unknown(
+                "usługa ma własne położenie cache (--cache-dir, RCLONE_CACHE_DIR, HOME/XDG_CACHE_HOME albo EnvironmentFile)".into(),
+            );
+        }
+        Ok(_) => {}
+        Err(e) => return Pending::Unknown(e),
+    }
+    // The running mount says where its cache is: it must be under a root we scan.
+    if let Some((v, m)) = active_dirs {
+        if !(under_any(v, &roots) && under_any(m, &roots)) {
+            return Pending::Unknown(format!("cache usługi ({}) jest poza sprawdzanymi katalogami", v.display()));
+        }
+    }
     let (ex_vfs, ex_meta) = match active_dirs {
         Some((v, m)) => (Some(v.as_path()), Some(m.as_path())),
         None => (None, None),
@@ -479,7 +512,7 @@ fn remove_with(name: &str, s: &mut impl RemoveSteps) -> Result<(), String> {
     s.stop(name)?;
     // Re-check the stopped cache after unmount: files open for writing or modified between the pre-check
     // and unmount only become visible as dirty entries once closed/unmounted.
-    may_remove(s.pending_cache(name))?;
+    may_remove(s.pending_cache(name)).map_err(|e| format!("{e} Usługa jest już zatrzymana: uruchom ją przyciskiem Uruchom."))?;
     s.delete_remote(name)?;
     s.clean_up(name);
     Ok(())
@@ -655,9 +688,30 @@ mod tests {
         // A failing step is the last one run: the remote and the cache survive anything unsent or unknown.
         for (i, step) in all[..4].iter().enumerate() {
             let mut f = Fake { fail: step, log: vec![] };
-            assert!(remove_with("acc", &mut f).is_err(), "{step}");
+            let e = remove_with("acc", &mut f).unwrap_err();
             assert_eq!(f.log, all[..=i], "{step}");
+            // Refused after the stop: the user must learn the service is no longer running.
+            assert_eq!(e.contains("Uruchom"), *step == "pending_cache", "{step}: {e}");
         }
+    }
+
+    #[test]
+    fn unit_settings_that_move_the_cache_are_spotted() {
+        let plain = "ExecStart={ path=/usr/bin/rclone ; argv[]=/usr/bin/rclone mount acc: /h/GoogleDrive/acc --vfs-cache-mode full ; }\nEnvironment=\nEnvironmentFiles=\n";
+        assert!(!unit_moves_cache(plain));
+        assert!(unit_moves_cache("ExecStart={ argv[]=/usr/bin/rclone mount --cache-dir=/data/rc ; }"));
+        assert!(unit_moves_cache("Environment=FOO=1 XDG_CACHE_HOME=/data"));
+        assert!(unit_moves_cache("Environment=RCLONE_CACHE_DIR=/data"));
+        assert!(unit_moves_cache("EnvironmentFiles=/home/u/rc.vars (ignore_errors=no)"));
+    }
+
+    #[test]
+    fn active_cache_must_be_under_a_scanned_root() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("rclone");
+        std::fs::create_dir_all(root.join("vfs/acc{h}")).unwrap();
+        assert!(under_any(&root.join("vfs/acc{h}"), &[d.path().join("x"), root.clone()]));
+        assert!(!under_any(Path::new("/data/rc/vfs/acc{h}"), &[root]));
     }
 
     #[test]

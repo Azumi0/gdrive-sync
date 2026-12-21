@@ -58,14 +58,16 @@ unit_path=$(systemctl --user show -p UnitPath --value)
 grep -qxF "$unit_dir" <<<"${unit_path// /$'\n'}" \
   || { echo "systemd does not look for units in $unit_dir (XDG_CONFIG_HOME differs from systemd's); run without it"; exit 1; }
 mkdir -p "$unit_dir"
-# Same rule as the GUI: install when missing; replace when written for another version (old copy kept as .bak);
-# a copy with the current version, or a symlink, is left alone.
+# Same rule as the GUI: install when missing; replace when written for an older version or none (old copy kept
+# as .bak); a copy with the current or a newer version (from a newer build), or a symlink, is left alone.
 src="$(dirname "$0")/rclone-gdrive@.service"
 dest="$unit_dir/rclone-gdrive@.service"
 version() { sed -n 's/^X-GdriveSync-Version=//p; T; q' "$1" | tr -d '[:space:]'; }
+# older HAVE WANT: false when equal; true when HAVE is missing, not dotted numbers, or sorts before WANT.
+older() { [ "$1" != "$2" ] || return 1; [[ $1 =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 0; printf '%s\n%s\n' "$1" "$2" | sort -VC; }
 if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
   install -m 644 "$src" "$dest"
-elif [ ! -L "$dest" ] && [ "$(version "$dest")" != "$(version "$src")" ]; then
+elif [ ! -L "$dest" ] && older "$(version "$dest")" "$(version "$src")"; then
   # Never overwrite an earlier backup; write backup and staged copy first, then atomically replace $dest.
   bak="$dest.bak"; n=0
   while [ -e "$bak" ] || [ -L "$bak" ]; do n=$((n + 1)); bak="$dest.bak.$n"; done

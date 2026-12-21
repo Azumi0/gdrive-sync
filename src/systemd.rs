@@ -68,6 +68,19 @@ pub fn template_dir() -> PathBuf {
     base.join("systemd/user")
 }
 
+/// An installed template is replaced only when it has no (readable) version or an older one. A newer one comes from
+/// a newer build of the app: replacing it would make two builds swap it back and forth, piling up `.bak` files.
+pub fn should_replace(installed: Option<&str>) -> bool {
+    if installed == Some(APP_VERSION) {
+        return false;
+    }
+    let parse = |v: &str| v.split('.').map(str::parse::<u64>).collect::<Result<Vec<_>, _>>().ok();
+    match (installed.and_then(parse), parse(APP_VERSION)) {
+        (Some(have), Some(want)) => have < want,
+        _ => true,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TemplateStatus {
     Missing,
@@ -121,9 +134,9 @@ fn write_backup(dir: &Path, src: &[u8]) -> io::Result<PathBuf> {
     }
 }
 
-/// Installs the template when it is missing, or replaces it when it was written for another app version
-/// (the old copy, possibly tuned by hand, is kept as `.bak`). A copy with the current version is left alone, so
-/// hand edits survive until the next upgrade. A symlink is the user's own arrangement and is never touched.
+/// Installs the template when it is missing, or replaces it when it was written for an older app version or none
+/// (the old copy, possibly tuned by hand, is kept as `.bak`). A copy with the current or a newer version is left
+/// alone, so hand edits survive until the next upgrade. A symlink is the user's own arrangement and is never touched.
 /// The backup is written and the new file is staged beside the target before an atomic rename, so there is
 /// never a window where `rclone-gdrive@.service` is missing.
 pub fn install_template_in(dir: &Path) -> io::Result<InstallAction> {
@@ -133,7 +146,7 @@ pub fn install_template_in(dir: &Path) -> io::Result<InstallAction> {
         Ok(_) => {
             let bytes = std::fs::read(&path)?;
             let have = String::from_utf8_lossy(&bytes);
-            if template_version(&have) == template_version(UNIT_TEMPLATE) {
+            if !should_replace(template_version(&have)) {
                 return Ok(InstallAction::Unchanged);
             }
             Some(bytes)
@@ -278,6 +291,12 @@ pub fn restart_unless_running(account: &str) -> Result<bool, String> {
     systemctl(&["restart", &unit(account)]).map(|_| true)
 }
 
+/// The unit settings that can move rclone's cache: its command line and its environment.
+pub fn cache_settings(account: &str) -> Result<String, String> {
+    require_valid_name(account)?;
+    systemctl(&["show", "-p", "ExecStart,Environment,EnvironmentFiles", &unit(account)])
+}
+
 /// Parse `systemctl show-environment` (`KEY=value` lines; values with special characters come as `$'...'`,
 /// which this keeps verbatim: it only matters for exotic paths).
 pub fn parse_env(out: &str) -> HashMap<String, String> {
@@ -410,6 +429,13 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".rclone-gdrive@.service.tmp"))
             .collect();
         assert!(leftover_tmps.is_empty(), "temp file leaked: {leftover_tmps:?}");
+        // newer version (from a newer build): untouched, so two builds don't keep swapping it
+        let newer = format!("{VERSION_KEY}999.0.0\n# newer\n");
+        std::fs::write(&f, &newer).unwrap();
+        assert_eq!(install_template_in(&dir).unwrap(), InstallAction::Unchanged);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), newer);
+        assert!(should_replace(Some("0.0.9")) && should_replace(None) && should_replace(Some("x.y")));
+        assert!(!should_replace(Some(APP_VERSION)) && !should_replace(Some("999.0")));
         // a second upgrade keeps the first backup
         std::fs::write(&f, "no version line\n").unwrap();
         assert_eq!(installed_status_in(&dir), TemplateStatus::Installed(None));

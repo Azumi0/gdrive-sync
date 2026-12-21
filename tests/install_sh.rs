@@ -231,6 +231,14 @@ fn upgrades_old_template_with_non_destructive_backups_and_preserves_symlinks() {
     assert!(std::fs::read_to_string(&bak).unwrap().contains("# old1"));
     assert_eq!(std::fs::read_to_string(&bak1).unwrap(), "no version header\n");
 
+    // Newer version (from a newer build) -> left alone, no new backup.
+    let newer = "[Unit]\nX-GdriveSync-Version=999.0.0\n# newer\n";
+    std::fs::write(&unit, newer).unwrap();
+    let out = h.cmd(&["acc"]).output().unwrap();
+    assert!(out.status.success(), "{}", combined_output(&out));
+    assert_eq!(std::fs::read_to_string(&unit).unwrap(), newer);
+    assert!(!h.xdg_config.join("systemd/user/rclone-gdrive@.service.bak.2").exists());
+
     // Symlink -> left untouched even if pointing to an older version.
     std::fs::remove_file(&unit).unwrap();
     let target = h.dir.path().join("custom.service");

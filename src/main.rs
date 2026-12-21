@@ -186,7 +186,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     TemplateStatus::Symlink(Some(v)) => format!("{v} (dowiązanie symboliczne — aplikacja go nie modyfikuje)"),
                     TemplateStatus::Symlink(None) => "dowiązanie symboliczne — aplikacja go nie modyfikuje".to_string(),
                     TemplateStatus::Installed(Some(v)) if v == systemd::APP_VERSION => format!("{v} (aktualny)"),
-                    TemplateStatus::Installed(Some(v)) => format!("{v} (inny niż aplikacja; zostanie podmieniony przy następnym dodaniu lub uruchomieniu konta, stara kopia trafi do .bak)"),
+                    TemplateStatus::Installed(Some(v)) if !systemd::should_replace(Some(&v)) => format!("{v} (nowszy niż aplikacja — aplikacja go nie modyfikuje)"),
+                    TemplateStatus::Installed(Some(v)) => format!("{v} (starszy niż aplikacja; zostanie podmieniony przy następnym dodaniu lub uruchomieniu konta, stara kopia trafi do .bak)"),
                     TemplateStatus::Installed(None) => "bez numeru wersji (zostanie podmieniony przy następnym dodaniu lub uruchomieniu konta, stara kopia trafi do .bak)".to_string(),
                     TemplateStatus::Error(e) => format!("nie można odczytać ({e})"),
                 }
