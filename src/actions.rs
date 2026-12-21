@@ -165,12 +165,17 @@ fn relogin(name: &str, on_url: impl Fn(String) + Send + 'static, cancel: &Atomic
     }
 }
 
+fn refresh_token(text: &str, name: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(&conf::token(text, name)?).ok()?;
+    v["refresh_token"].as_str().filter(|r| !r.is_empty()).map(str::to_string)
+}
+
 /// Starts the note a failed key switch adds when the old key could not be put back; the GUI shows it even after a cancel.
 pub const RESTORE_FAILED: &str = " (uwaga: nie udało się przywrócić poprzedniego klucza";
 
 /// The refresh token belongs to the OAuth client, so a new client needs a new login, and the mount a restart (it holds
 /// the old client). A failed or cancelled login leaves rclone's old token in place, so putting the old client back
-/// keeps the account working as before; if the token did change, the new client stays with it.
+/// keeps the account working as before; if the new client's token did land, the switch is finished instead.
 fn switch_client(
     name: &str,
     old: &conf::Client,
@@ -178,17 +183,18 @@ fn switch_client(
     on_url: impl Fn(String) + Send + 'static,
     cancel: &AtomicBool,
 ) -> Result<AddOutcome, String> {
-    let old_token = conf::token(&conf::read_checked()?, name);
+    let old_refresh = refresh_token(&conf::read_checked()?, name);
     conf::set_client(name, new)?;
     if let Err(mut e) = login::authorize(name, on_url, cancel) {
-        // A cancel can land after rclone stored the new client's token: the old key would not match it.
-        if conf::read_checked().is_ok_and(|t| conf::token(&t, name) != old_token) {
+        // A cancel can land after rclone stored the new client's token; only that brings a new refresh token (a running
+        // mount's hourly refresh keeps it), and the old key would not match it.
+        let landed = conf::read_checked().is_ok_and(|t| refresh_token(&t, name).is_some_and(|r| Some(r) != old_refresh));
+        if !landed {
+            if let Err(re) = conf::set_client(name, old) {
+                e.push_str(&format!("{RESTORE_FAILED} w [{name}]: {re})"));
+            }
             return Err(e);
         }
-        if let Err(re) = conf::set_client(name, old) {
-            e.push_str(&format!("{RESTORE_FAILED} w [{name}]: {re})"));
-        }
-        return Err(e);
     }
     match systemd::restart(name) {
         Ok(()) => Ok(AddOutcome::Ready),

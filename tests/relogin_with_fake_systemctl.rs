@@ -26,9 +26,10 @@ printf 'Use web browser?\ny/n> '
 read -t 5 answer || exit 3
 [ -n "$FAKE_SEEN" ] && grep '^client_id' "$RCLONE_CONFIG" > "$FAKE_SEEN"
 case "$FAKE_MODE" in
-  ok) printf 'token = {"a":1}\n' >> "$RCLONE_CONFIG" ;;
+  ok) printf 'token = {"access_token":"a","refresh_token":"r1"}\n' >> "$RCLONE_CONFIG" ;;
   hang) exec sleep 30 ;;
-  late) printf 'token = {"b":2}\n' >> "$RCLONE_CONFIG"; exec sleep 30 ;;
+  late) printf 'token = {"access_token":"b","refresh_token":"r2"}\n' >> "$RCLONE_CONFIG"; exec sleep 30 ;;
+  refresh) printf 'token = {"access_token":"a2","refresh_token":"r1"}\n' >> "$RCLONE_CONFIG"; exit 1 ;;
   corrupt) printf '# \xff\n' >> "$RCLONE_CONFIG"; exit 1 ;;
   *) echo "Failed to configure token: access_denied" >&2; exit 1 ;;
 esac
@@ -189,21 +190,32 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     assert_eq!(r.unwrap_err(), "anulowano");
     assert_eq!(conf::account_client(&conf::read(), "acc"), Some(client("new", true)));
 
-    // A cancel after rclone stored the new client's token keeps the new key, which matches that token.
+    // A mount refreshing its old token meanwhile (same refresh token, new access token) is no new login: the old key
+    // is put back and nothing restarts.
+    let (r, calls) = run("active", "refresh", Login::Again(Some(client("id", false))));
+    assert!(r.is_err(), "{r:?}");
+    assert!(!calls.contains("restart"), "{calls}");
+    assert_eq!(conf::account_client(&conf::read(), "acc"), Some(client("new", true)));
+
+    // A cancel after rclone stored the new client's token (a new refresh token) finishes the switch: the new key
+    // stays with that token and the mount restarts onto it.
     unsafe { std::env::set_var("FAKE_MODE", "late") };
+    let _ = std::fs::remove_file(&log);
     let cancel = Arc::new(AtomicBool::new(false));
     let c = cancel.clone();
     std::thread::spawn(move || {
         // Cancel only once the token is written, so the test never races the fake rclone.
-        while conf::token(&conf::read(), "acc").as_deref() != Some(r#"{"b":2}"#) {
+        while conf::token(&conf::read(), "acc").as_deref() != Some(r#"{"access_token":"b","refresh_token":"r2"}"#) {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         c.store(true, std::sync::atomic::Ordering::SeqCst);
     });
     let r = actions::add_account("acc", Login::Again(Some(client("id", false))), |_| {}, &cancel);
-    assert_eq!(r.unwrap_err(), "anulowano");
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(r, Ok(AddOutcome::Ready), "{calls}");
+    assert!(calls.contains("--user restart rclone-gdrive@acc.service"), "{calls}");
     assert_eq!(conf::account_client(&conf::read(), "acc"), Some(client("id", false)));
-    assert_eq!(conf::token(&conf::read(), "acc").as_deref(), Some(r#"{"b":2}"#));
+    assert_eq!(conf::token(&conf::read(), "acc").as_deref(), Some(r#"{"access_token":"b","refresh_token":"r2"}"#));
 
     // A restore that fails (here: rclone left a non-UTF-8 byte the rewrite refuses) is said in the error, which the
     // GUI shows even after a cancel.
