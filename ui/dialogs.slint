@@ -1,4 +1,4 @@
-import { Button, LineEdit, ScrollView } from "std-widgets.slint";
+import { Button, CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { AppState } from "state.slint";
 
@@ -64,7 +64,8 @@ export component AddDialog inherits Modal {
     }
     if !AppState.add-busy : VerticalLayout {
         spacing: Theme.space-m;
-        if !AppState.add-name-locked : Text {
+        // Shown with the key fields, so a user ticking "Własny klucz" also learns how to make one.
+        if (AppState.add-has-global ? AppState.add-own-client : !AppState.add-name-locked) : Text {
             text: "Dysk Google podłączasz własnym klientem OAuth (typ „Aplikacja komputerowa”, zakres „drive”). Jak go utworzyć: sekcja „Klient OAuth” w README.";
             wrap: word-wrap;
             color: Theme.text-muted;
@@ -76,20 +77,33 @@ export component AddDialog inherits Modal {
             value <=> AppState.add-name;
             enabled: !AppState.add-name-locked;
         }
-        if !AppState.add-name-locked : Field {
+        if AppState.add-has-global : CheckBox {
+            text: "Własny klucz dla tego konta";
+            checked <=> AppState.add-own-client;
+            changed checked => { AppState.add-warning = ""; }
+        }
+        if (AppState.add-has-global ? AppState.add-own-client : !AppState.add-name-locked) : Field {
             label: "Client ID";
             placeholder: "123-abc.apps.googleusercontent.com";
             value <=> AppState.add-client-id;
+            changed value => { AppState.add-warning = ""; }
         }
-        if !AppState.add-name-locked : Field {
+        if (AppState.add-has-global ? AppState.add-own-client : !AppState.add-name-locked) : Field {
             label: "Client secret";
             secret: true;
             value <=> AppState.add-client-secret;
+            changed value => { AppState.add-warning = ""; }
         }
         if AppState.add-error != "" : Text {
             text: AppState.add-error;
             wrap: word-wrap;
             color: Theme.error;
+            font-size: Theme.font-small;
+        }
+        if AppState.add-warning != "" : Text {
+            text: AppState.add-warning;
+            wrap: word-wrap;
+            color: Theme.warning;
             font-size: Theme.font-small;
         }
     }
@@ -130,7 +144,7 @@ export component AddDialog inherits Modal {
             clicked => { AppState.add-cancel(); }
         }
         if !AppState.add-busy : Button {
-            text: "Zaloguj w przeglądarce";
+            text: AppState.add-warning != "" ? "Zmień klucz i zaloguj" : "Zaloguj w przeglądarce";
             primary: true;
             clicked => { AppState.add-submit(); }
         }
@@ -230,6 +244,52 @@ export component InfoDialog inherits Modal {
             text: "Zamknij";
             primary: true;
             clicked => { AppState.info-visible = false; }
+        }
+    }
+}
+
+export component SettingsDialog inherits Modal {
+    card-width: 520px;
+    escape => { AppState.settings-cancel(); }
+    Text {
+        text: "Ustawienia";
+        font-size: Theme.font-heading;
+        font-weight: 600;
+        color: Theme.text;
+    }
+    Text {
+        text: "Klucz globalny (klient OAuth) dostają nowe konta. Jego zmiana nie przełącza istniejących kont: konta na kluczu globalnym przełączysz przyciskiem „Zaloguj ponownie”. Jak utworzyć klucz: sekcja „Klient OAuth” w README.";
+        wrap: word-wrap;
+        color: Theme.text-muted;
+        font-size: Theme.font-small;
+    }
+    Field {
+        label: "Client ID";
+        placeholder: "123-abc.apps.googleusercontent.com";
+        value <=> AppState.settings-client-id;
+    }
+    Field {
+        label: "Client secret";
+        secret: true;
+        value <=> AppState.settings-client-secret;
+    }
+    if AppState.settings-error != "" : Text {
+        text: AppState.settings-error;
+        wrap: word-wrap;
+        color: Theme.error;
+        font-size: Theme.font-small;
+    }
+    HorizontalLayout {
+        spacing: Theme.space-s;
+        alignment: end;
+        Button {
+            text: "Anuluj";
+            clicked => { AppState.settings-cancel(); }
+        }
+        Button {
+            text: "Zapisz";
+            primary: true;
+            clicked => { AppState.settings-save(); }
         }
     }
 }

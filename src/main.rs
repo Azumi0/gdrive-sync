@@ -1,8 +1,8 @@
-use gdrive_sync::actions::{self, AddOutcome, Pending};
+use gdrive_sync::actions::{self, AddOutcome, Login, Pending};
 use gdrive_sync::collect::{Collector, Health as Sys, Snapshot, human_size};
 use gdrive_sync::rc::Kind;
 use gdrive_sync::systemd::TemplateStatus;
-use gdrive_sync::{conf, diag, systemd};
+use gdrive_sync::{conf, diag, settings, systemd};
 use slint::{ComponentHandle, Model, VecModel};
 use std::cell::RefCell;
 use std::process::Command;
@@ -47,7 +47,7 @@ fn try_acquire_action(flag: &Arc<AtomicBool>, ui: &AppWindow) -> Option<BusyGuar
 }
 
 fn any_modal_open(st: &AppState) -> bool {
-    st.get_add_visible() || st.get_remove_visible() || st.get_stop_visible() || st.get_info_visible() || st.get_message_visible()
+    st.get_add_visible() || st.get_remove_visible() || st.get_stop_visible() || st.get_info_visible() || st.get_message_visible() || st.get_settings_visible()
 }
 
 fn close_modals(st: &AppState) {
@@ -57,6 +57,7 @@ fn close_modals(st: &AppState) {
     st.set_remove_visible(false);
     st.set_stop_visible(false);
     st.set_info_visible(false);
+    st.set_settings_visible(false);
 }
 
 /// Update a list model row by row. `set_vec` would rebuild every row, and a rebuilt row loses its
@@ -203,6 +204,44 @@ fn main() -> Result<(), slint::PlatformError> {
     let action_busy = Arc::new(AtomicBool::new(false));
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
 
+    // --- settings: the global OAuth client -------------------------------------------
+    {
+        let w = ui.as_weak();
+        st.on_settings_open(move || {
+            let ui = w.upgrade().unwrap();
+            let st = ui.global::<AppState>();
+            if st.get_add_busy() {
+                return;
+            }
+            close_modals(&st);
+            let (id, secret) = settings::load().or_else(|| conf::existing_client(&conf::read())).unwrap_or_default();
+            st.set_settings_client_id(id.into());
+            st.set_settings_client_secret(secret.into());
+            st.set_settings_error("".into());
+            st.set_settings_visible(true);
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let wake = wake_tx.clone();
+        st.on_settings_save(move || {
+            let ui = w.upgrade().unwrap();
+            let st = ui.global::<AppState>();
+            let (id, secret) = (st.get_settings_client_id().trim().to_string(), st.get_settings_client_secret().trim().to_string());
+            match settings::save(&id, &secret) {
+                Ok(()) => {
+                    st.set_settings_visible(false);
+                    let _ = wake.send(()); // re-poll now, so accounts on the old key say so at once
+                }
+                Err(e) => st.set_settings_error(e.into()),
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        st.on_settings_cancel(move || w.upgrade().unwrap().global::<AppState>().set_settings_visible(false));
+    }
+
     // --- add / re-login -------------------------------------------------------------
     {
         let w = ui.as_weak();
@@ -219,6 +258,9 @@ fn main() -> Result<(), slint::PlatformError> {
             st.set_add_name_locked(false);
             st.set_add_client_id(id.into());
             st.set_add_client_secret(secret.into());
+            st.set_add_has_global(settings::load().is_some());
+            st.set_add_own_client(false);
+            st.set_add_warning("".into());
             st.set_add_error("".into());
             st.set_add_busy(false);
             st.set_add_visible(true);
@@ -240,17 +282,26 @@ fn main() -> Result<(), slint::PlatformError> {
                     return;
                 }
             };
+            let current = if locked { conf::account_client(&text, &name) } else { None };
+            let (login, switches) = actions::form_login(locked, settings::load(), st.get_add_own_client(), (&id, &secret), current.as_ref());
+            let bad_cred = matches!(&login, Login::New(c) | Login::Again(Some(c)) if !(conf::valid_cred(&c.id) && conf::valid_cred(&c.secret)));
             let err = if !conf::valid_name(&name) {
                 Some("Nazwa: 1–32 znaków, zaczyna się od litery lub cyfry, dalej litery, cyfry, _ lub -.")
             } else if !locked && conf::exists(&text, &name) {
                 Some("Konto o takiej nazwie już istnieje w rclone.")
-            } else if !locked && !(conf::valid_cred(&id) && conf::valid_cred(&secret)) {
+            } else if bad_cred {
                 Some("Client ID i Client secret są wymagane (bez spacji).")
             } else {
                 None
             };
             if let Some(e) = err {
                 st.set_add_error(e.into());
+                return;
+            }
+            // Switching the key restarts the mount: say so once, and go on at the second click.
+            if switches && st.get_add_warning().is_empty() {
+                st.set_add_error("".into());
+                st.set_add_warning(format!("Zmiana klucza OAuth: po zalogowaniu usługa {name} zostanie zrestartowana, a pliki otwarte w ~/GoogleDrive/{name} zostaną zamknięte. Niewysłane pliki wyślą się po restarcie.").into());
                 return;
             }
             // Also held by a removal, so a re-login can never restart a mount that is being removed.
@@ -272,7 +323,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let on_url = move |url: String| {
                         let _ = w2.upgrade_in_event_loop(move |ui| ui.global::<AppState>().set_add_url(url.into()));
                     };
-                    actions::add_account(&name, (!locked).then_some((id, secret)), on_url, &cancel)
+                    actions::add_account(&name, login, on_url, &cancel)
                 };
                 let was_cancelled = cancel.load(Ordering::SeqCst);
                 let _ = wake.send(());
@@ -282,6 +333,14 @@ fn main() -> Result<(), slint::PlatformError> {
                     match result {
                         Ok(AddOutcome::Ready) => {
                             st.set_add_visible(false);
+                            // The cancel came after the new key's login landed: the switch stands, which the user did not expect.
+                            if was_cancelled && switches {
+                                st.set_message_title("Klucz OAuth został zmieniony".into());
+                                st.set_message_text(format!(
+                                    "Logowanie nowym kluczem zakończyło się, zanim anulowanie zadziałało, więc konto {name} zostało na nowym kluczu, a jego usługa została zrestartowana."
+                                ).into());
+                                st.set_message_visible(true);
+                            }
                         }
                         Ok(AddOutcome::KeptRunning) => {
                             st.set_add_visible(false);
@@ -302,10 +361,29 @@ fn main() -> Result<(), slint::PlatformError> {
                                 }
                                 .into(),
                             );
-                            st.set_message_text(error.into());
+                            let note = if was_cancelled && switches {
+                                "Logowanie nowym kluczem zakończyło się, zanim anulowanie zadziałało, więc konto zostało na nowym kluczu.\n\n"
+                            } else {
+                                ""
+                            };
+                            st.set_message_text(format!("{note}{error}").into());
                             st.set_message_visible(true);
                         }
-                        Err(_) if was_cancelled => st.set_add_visible(false),
+                        Err(e) if was_cancelled => {
+                            st.set_add_visible(false);
+                            let title = if e.contains(actions::RESTORE_FAILED) {
+                                Some("Nie udało się przywrócić poprzedniego klucza")
+                            } else if e.contains(actions::ROLLBACK_FAILED) {
+                                Some("Nie udało się wycofać nowego konta")
+                            } else {
+                                None
+                            };
+                            if let Some(title) = title {
+                                st.set_message_title(title.into());
+                                st.set_message_text(e.into());
+                                st.set_message_visible(true);
+                            }
+                        }
                         Err(e) => st.set_add_error(e.into()),
                     }
                 });
@@ -334,6 +412,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             }
             close_modals(&st);
+            let current = conf::account_client(&conf::read(), &name);
+            st.set_add_has_global(settings::load().is_some());
+            st.set_add_own_client(current.as_ref().is_some_and(|c| c.own));
+            let (id, secret) = current.map(|c| (c.id, c.secret)).unwrap_or_default();
+            st.set_add_client_id(id.into());
+            st.set_add_client_secret(secret.into());
+            st.set_add_warning("".into());
             st.set_add_title(format!("Zaloguj ponownie: {name}").into());
             st.set_add_name(name);
             st.set_add_name_locked(true);
@@ -509,6 +594,14 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    let unsettled = actions::recover_switches();
+    if !unsettled.is_empty() {
+        show_message(
+            &ui.as_weak(),
+            "Nie udało się dokończyć zmiany klucza OAuth",
+            format!("Aplikacja została zamknięta w trakcie zmiany klucza i nie mogła jej teraz dokończyć. Spróbuje ponownie przy następnym uruchomieniu.\n\n{}", unsettled.join("\n")),
+        );
+    }
     let result = ui.run();
     // Closing the window mid-login must not leave rclone holding the OAuth port (53682) or a token-less account behind:
     // the login thread kills its child and rolls back when it sees `cancel`. A stop/start/remove already running is

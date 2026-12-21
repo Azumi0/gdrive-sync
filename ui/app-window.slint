@@ -1,7 +1,7 @@
 import { Button, ListView, ProgressIndicator } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { AppState, AccountRow, TransferRow, Health, TransferKind } from "state.slint";
-import { AddDialog, RemoveDialog, StopDialog, InfoDialog, MessageDialog } from "dialogs.slint";
+import { AddDialog, RemoveDialog, StopDialog, InfoDialog, SettingsDialog, MessageDialog } from "dialogs.slint";
 
 export { AppState, AccountRow, TransferRow, Health, TransferKind }
 
@@ -357,6 +357,13 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         alignment: start;
                         Button {
+                            text: "Ustawienia";
+                            clicked => { AppState.settings-open(); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: start;
+                        Button {
                             text: "Dodaj konto";
                             primary: true;
                             clicked => { AppState.add-open(); }
@@ -491,5 +498,6 @@ export component AppWindow inherits Window {
     if AppState.remove-visible : RemoveDialog { }
     if AppState.stop-visible : StopDialog { }
     if AppState.info-visible : InfoDialog { }
+    if AppState.settings-visible : SettingsDialog { }
     if AppState.message-visible : MessageDialog { }
 }

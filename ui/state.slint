@@ -38,6 +38,10 @@ export global AppState {
     in-out property <string> add-client-id;
     in-out property <string> add-client-secret;
     in property <bool> add-name-locked;
+    in property <bool> add-has-global;
+    in-out property <bool> add-own-client;
+    // set when the chosen key differs from the account's: the next click switches it and restarts the mount; cleared on any input change
+    in-out property <string> add-warning;
 
     // remove dialog
     in property <bool> remove-visible;
@@ -48,6 +52,15 @@ export global AppState {
     in property <bool> stop-visible;
     in property <string> stop-name;
     in property <string> stop-warning;
+
+    // settings dialog: the global OAuth client
+    in property <bool> settings-visible;
+    in-out property <string> settings-client-id;
+    in-out property <string> settings-client-secret;
+    in property <string> settings-error;
+    callback settings-open();
+    callback settings-save();
+    callback settings-cancel();
 
     // about / info dialog
     in-out property <bool> info-visible;

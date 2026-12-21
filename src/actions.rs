@@ -3,7 +3,7 @@
 
 use crate::collect::{Health, health};
 use crate::rc::{self, Kind};
-use crate::{conf, login, systemd};
+use crate::{conf, login, settings, systemd};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 /// Outcome of `add_account` once OAuth login has succeeded.
 #[derive(Debug, PartialEq)]
 pub enum AddOutcome {
-    /// Account added and started, or re-logged in and restarted.
+    /// Account added and started, re-logged in and restarted, or switched to another key and restarted.
     Ready,
     /// Re-logged in while the mount was running; mount keeps the previous login until restarted/refreshed.
     KeptRunning,
@@ -83,59 +83,234 @@ fn check_service_sees_same_conf() -> Result<(), String> {
     Ok(())
 }
 
-/// Add a new account (`creds` = Some) or log an existing one in again (None).
+/// What the add / re-login form asks for.
+#[derive(Debug, PartialEq)]
+pub enum Login {
+    /// A new account on this OAuth client.
+    New(conf::Client),
+    /// A re-login. Some = the client the account should be on; when its id or secret differs from the current one, the account is switched.
+    Again(Option<conf::Client>),
+}
+
+/// What the add / re-login form submits, and whether it switches the account's key (the form confirms that first: it
+/// restarts the mount). `form` is the key typed in the form, `current` the account's key in rclone.conf.
+pub fn form_login(locked: bool, global: Option<(String, String)>, own: bool, form: (&str, &str), current: Option<&conf::Client>) -> (Login, bool) {
+    let typed = |own| conf::Client { id: form.0.to_string(), secret: form.1.to_string(), own };
+    let global_client = |(id, secret): (String, String)| conf::Client { id, secret, own: false };
+    // Without a global key the form's key is used (the first account's then becomes global), and a re-login keeps
+    // the account's key, as before Settings existed.
+    let login = match (locked, global, own) {
+        (false, None, _) => Login::New(typed(false)),
+        (false, Some(g), false) => Login::New(global_client(g)),
+        (false, Some(_), true) => Login::New(typed(true)),
+        (true, None, _) => Login::Again(None),
+        (true, Some(g), false) => Login::Again(Some(global_client(g))),
+        (true, Some(_), true) => Login::Again(Some(typed(true))),
+    };
+    let switches = matches!((&login, current), (Login::Again(Some(c)), Some(cur)) if !conf::same_key(cur, &c.id, &c.secret));
+    (login, switches)
+}
+
 pub fn add_account(
     name: &str,
-    creds: Option<(String, String)>,
+    login: Login,
     on_url: impl Fn(String) + Send + 'static,
     cancel: &AtomicBool,
 ) -> Result<AddOutcome, String> {
     if !conf::valid_name(name) {
         return Err("nieprawidłowa nazwa konta".into());
     }
-    if let Some((id, secret)) = &creds {
-        if !(conf::valid_cred(id) && conf::valid_cred(secret)) {
+    if let Login::New(c) | Login::Again(Some(c)) = &login {
+        if !(conf::valid_cred(&c.id) && conf::valid_cred(&c.secret)) {
             return Err("nieprawidłowy Client ID lub Client secret".into());
         }
     }
     check_service_sees_same_conf()?;
-    let created = creds.is_some();
-    if let Some((id, secret)) = creds {
-        // Checked here, not only in the form: the rollback below deletes the remote, which must never be the user's own.
-        if conf::exists(&conf::read_checked()?, name) {
-            return Err("konto o takiej nazwie już istnieje w rclone".into());
+    match login {
+        Login::New(c) => new_account(name, &c, on_url, cancel),
+        Login::Again(Some(c)) => {
+            let current = conf::account_client(&conf::read_checked()?, name).ok_or_else(|| format!("brak konta [{name}] w rclone.conf"))?;
+            if !conf::same_key(&current, &c.id, &c.secret) {
+                return switch_client(name, &current, &c, on_url, cancel);
+            }
+            // Only the marker differs: the token still matches the key, so nothing needs a restart. Written after the
+            // login, so a failed or cancelled one changes nothing.
+            let outcome = relogin(name, on_url, cancel)?;
+            if current.own != c.own {
+                conf::set_client(name, &c)?;
+            }
+            Ok(outcome)
         }
-        // Check required service binaries before mutating systemd or rclone.conf so a missing binary never leaves a broken section behind.
-        check_service_binaries()?;
-        systemd::install_template()?;
-        conf::append_section(&conf::new_section(name, &id, &secret)).map_err(|e| format!("nie można zapisać rclone.conf: {e}"))?;
+        Login::Again(None) => relogin(name, on_url, cancel),
     }
+}
+
+/// Marks an error whose rollback of a new account's section failed: the GUI shows it even after a cancel.
+pub const ROLLBACK_FAILED: &str = " (uwaga: nie udało się wycofać wpisu";
+
+fn new_account(name: &str, c: &conf::Client, on_url: impl Fn(String) + Send + 'static, cancel: &AtomicBool) -> Result<AddOutcome, String> {
+    // Checked here, not only in the form: the rollback below deletes the remote, which must never be the user's own.
+    if conf::exists(&conf::read_checked()?, name) {
+        return Err("konto o takiej nazwie już istnieje w rclone".into());
+    }
+    // Check required service binaries before mutating systemd or rclone.conf so a missing binary never leaves a broken section behind.
+    check_service_binaries()?;
+    systemd::install_template()?;
+    conf::append_section(&conf::new_section(name, c)).map_err(|e| format!("nie można zapisać rclone.conf: {e}"))?;
     if let Err(mut e) = login::authorize(name, on_url, cancel) {
-        if created {
-            // Roll back the half-made account so the name can be used again.
-            match Command::new(systemd::rclone_bin()).args(["config", "delete", name]).output() {
-                Ok(out) if out.status.success() => {}
-                Ok(out) => {
-                    e.push_str(&format!(" (uwaga: nie udało się wycofać wpisu [{name}] z rclone.conf: {})", cmd_err(&out)));
-                }
-                Err(del_err) => {
-                    e.push_str(&format!(" (uwaga: nie udało się wycofać wpisu [{name}] z rclone.conf: {del_err})"));
-                }
+        // Roll back the half-made account so the name can be used again.
+        match Command::new(systemd::rclone_bin()).args(["config", "delete", name]).output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                e.push_str(&format!("{ROLLBACK_FAILED} [{name}] z rclone.conf: {})", cmd_err(&out)));
+            }
+            Err(del_err) => {
+                e.push_str(&format!("{ROLLBACK_FAILED} [{name}] z rclone.conf: {del_err})"));
             }
         }
         return Err(e);
     }
-    if created {
-        match systemd::start(name) {
-            Ok(()) => Ok(AddOutcome::Ready),
-            Err(error) => Ok(AddOutcome::ServiceError { created: true, error }),
+    if !c.own && settings::load().is_none() {
+        // The first account's key becomes the global one. Best effort: the account works either way, and Settings prefill from it.
+        let _ = settings::save(&c.id, &c.secret);
+    }
+    match systemd::start(name) {
+        Ok(()) => Ok(AddOutcome::Ready),
+        Err(error) => Ok(AddOutcome::ServiceError { created: true, error }),
+    }
+}
+
+fn relogin(name: &str, on_url: impl Fn(String) + Send + 'static, cancel: &AtomicBool) -> Result<AddOutcome, String> {
+    login::authorize(name, on_url, cancel)?;
+    match systemd::restart_unless_running(name) {
+        Ok(true) => Ok(AddOutcome::Ready),
+        Ok(false) => Ok(AddOutcome::KeptRunning),
+        Err(error) => Ok(AddOutcome::ServiceError { created: false, error }),
+    }
+}
+
+fn refresh_token(text: &str, name: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(&conf::token(text, name)?).ok()?;
+    v["refresh_token"].as_str().filter(|r| !r.is_empty()).map(str::to_string)
+}
+
+/// Whether the new client's login landed although `authorize` failed (a cancel after rclone stored the token). Only that
+/// brings a new refresh token: a running mount's hourly refresh keeps it, and the old key would not match it.
+fn landed(text: &str, name: &str, old_refresh: Option<&str>) -> bool {
+    refresh_token(text, name).is_some_and(|r| Some(r.as_str()) != old_refresh)
+}
+
+fn switch_record_text(old: &conf::Client, old_refresh: Option<&str>) -> String {
+    format!(
+        "pid = {}\nclient_id = {}\nclient_secret = {}\nown = {}\nrefresh_token = {}\n",
+        std::process::id(),
+        old.id,
+        old.secret,
+        old.own,
+        old_refresh.unwrap_or_default()
+    )
+}
+
+/// Settles key switches an app killed mid-login left behind (new key written, previous key in the record), as a cancel
+/// would: the previous key comes back unless the new key's login landed, which restarts the mount instead. Returns what
+/// could not be settled; those records stay for the next start.
+pub fn recover_switches() -> Vec<String> {
+    let Some(dir) = settings::path().and_then(|p| p.parent().map(Path::to_path_buf)) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut errors = Vec::new();
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        let Some(name) = file.to_str().and_then(|f| f.strip_prefix("switch-")).filter(|n| conf::valid_name(n)) else { continue };
+        if let Err(e) = recover_switch(name, &entry.path()) {
+            errors.push(format!("[{name}]: {e}"));
         }
-    } else {
-        match systemd::restart_unless_running(name) {
-            Ok(true) => Ok(AddOutcome::Ready),
-            Ok(false) => Ok(AddOutcome::KeptRunning),
-            Err(error) => Ok(AddOutcome::ServiceError { created: false, error }),
+    }
+    errors
+}
+
+/// A switch record: the key to go back to, its refresh token, and whether another live process is still in that switch.
+fn parse_switch_record(text: &str) -> (conf::Client, Option<String>, bool) {
+    let get = |key: &str| text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string()));
+    let old = conf::Client { id: get("client_id").unwrap_or_default(), secret: get("client_secret").unwrap_or_default(), own: get("own").as_deref() == Some("true") };
+    // shortcut: a reused pid of a live unrelated process reads as busy until that process ends; a lock file would be exact.
+    let busy = get("pid").is_some_and(|pid| pid != std::process::id().to_string() && Path::new(&format!("/proc/{pid}")).exists());
+    (old, get("refresh_token").filter(|r| !r.is_empty()), busy)
+}
+
+fn recover_switch(name: &str, record: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(record).map_err(|e| format!("nie można odczytać {}: {e}", record.display()))?;
+    let (old, refresh, busy) = parse_switch_record(&text);
+    if busy {
+        return Ok(()); // another window is still in that login
+    }
+    let conf_text = conf::read_checked()?;
+    if conf::exists(&conf_text, name) {
+        if landed(&conf_text, name, refresh.as_deref()) {
+            systemd::restart(name)?;
+        } else {
+            conf::set_client(name, &old)?;
         }
+    }
+    std::fs::remove_file(record).map_err(|e| format!("nie można usunąć {}: {e}", record.display()))
+}
+
+/// Starts the note a failed key switch adds when the old key could not be put back; the GUI shows it even after a cancel.
+pub const RESTORE_FAILED: &str = " (uwaga: nie udało się przywrócić poprzedniego klucza";
+
+/// The refresh token belongs to the OAuth client, so a new client needs a new login, and the mount a restart (it holds
+/// the old client). A failed or cancelled login leaves rclone's old token in place, so putting the old client back
+/// keeps the account working as before; if the new client's token did land, the switch is finished instead.
+fn switch_client(
+    name: &str,
+    old: &conf::Client,
+    new: &conf::Client,
+    on_url: impl Fn(String) + Send + 'static,
+    cancel: &AtomicBool,
+) -> Result<AddOutcome, String> {
+    // Kept until the switch is settled, so an app killed meanwhile settles it at its next start.
+    let record = settings::switch_record(name).ok_or("brak zmiennej HOME: nie można ustalić położenia ustawień")?;
+    let (old, old_refresh) = match std::fs::read_to_string(&record) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let old_refresh = refresh_token(&conf::read_checked()?, name);
+            conf::write_private(&record, &switch_record_text(old, old_refresh.as_deref()))
+                .map_err(|e| format!("nie można zapisać {}: {e}", record.display()))?;
+            (old.clone(), old_refresh)
+        }
+        Err(e) => return Err(format!("nie można odczytać {}: {e}", record.display())),
+        Ok(text) => {
+            // Left by a switch whose restore failed: its key is the one the token belongs to, so it stays the way back.
+            let (kept, refresh, busy) = parse_switch_record(&text);
+            if busy {
+                return Err(format!("Klucz konta {name} jest właśnie zmieniany w innym oknie aplikacji."));
+            }
+            (kept, refresh)
+        }
+    };
+    let old = &old;
+    let settled = || {
+        let _ = std::fs::remove_file(&record);
+    };
+    if let Err(e) = conf::set_client(name, new) {
+        settled();
+        return Err(e);
+    }
+    if let Err(mut e) = login::authorize(name, on_url, cancel) {
+        if !conf::read_checked().is_ok_and(|t| landed(&t, name, old_refresh.as_deref())) {
+            match conf::set_client(name, old) {
+                Ok(()) => settled(),
+                // The record stays: the next start tries again.
+                Err(re) => e.push_str(&format!("{RESTORE_FAILED} w [{name}]: {re})")),
+            }
+            return Err(e);
+        }
+    }
+    // Removed only after the restart ran (its failure is shown): until then the old mount, which holds the old client, is
+    // still up, so an app killed before it leaves the record for the next start to restart the mount.
+    let restarted = systemd::restart(name);
+    settled();
+    match restarted {
+        Ok(()) => Ok(AddOutcome::Ready),
+        Err(error) => Ok(AddOutcome::ServiceError { created: false, error }),
     }
 }
 
@@ -537,6 +712,27 @@ mod tests {
     }
 
     #[test]
+    fn form_login_picks_the_key_and_flags_only_a_real_switch() {
+        let c = |id: &str, secret: &str, own| conf::Client { id: id.into(), secret: secret.into(), own };
+        let g = || Some(("g".to_string(), "gs".to_string()));
+        let form = ("f", "fs");
+        // New accounts never switch.
+        assert_eq!(form_login(false, None, true, form, None), (Login::New(c("f", "fs", false)), false));
+        assert_eq!(form_login(false, g(), false, form, None), (Login::New(c("g", "gs", false)), false));
+        assert_eq!(form_login(false, g(), true, form, None), (Login::New(c("f", "fs", true)), false));
+        // Re-login without a global key keeps the account's key.
+        assert_eq!(form_login(true, None, false, form, Some(&c("x", "xs", false))), (Login::Again(None), false));
+        // Re-login onto the global key: a switch only when the id or the secret differs.
+        assert_eq!(form_login(true, g(), false, form, Some(&c("x", "xs", false))), (Login::Again(Some(c("g", "gs", false))), true));
+        assert_eq!(form_login(true, g(), false, form, Some(&c("g", "old", false))).1, true, "a rotated secret switches");
+        assert_eq!(form_login(true, g(), false, form, Some(&c("g", "gs", true))).1, false, "a marker-only change does not");
+        // Re-login onto its own key.
+        assert_eq!(form_login(true, g(), true, form, Some(&c("g", "gs", false))), (Login::Again(Some(c("f", "fs", true))), true));
+        assert_eq!(form_login(true, g(), true, form, Some(&c("f", "fs", true))).1, false);
+        assert_eq!(form_login(true, g(), true, form, None).1, false, "no account to compare with");
+    }
+
+    #[test]
     fn counts_only_dirty_cache_entries() {
         let d = tempfile::tempdir().unwrap();
         write(d.path(), "a/b/up.txt", "{\n\t\"Size\": 6,\n\t\"Dirty\": true\n}");
@@ -729,7 +925,7 @@ mod tests {
     #[test]
     fn add_account_rejects_bad_name_before_touching_anything() {
         let cancel = AtomicBool::new(false);
-        assert!(add_account("../bad", None, |_| {}, &cancel).is_err());
-        assert!(add_account("ok", Some(("bad id".into(), "sec".into())), |_| {}, &cancel).is_err());
+        assert!(add_account("../bad", Login::Again(None), |_| {}, &cancel).is_err());
+        assert!(add_account("ok", Login::New(conf::Client { id: "bad id".into(), secret: "sec".into(), own: false }), |_| {}, &cancel).is_err());
     }
 }
