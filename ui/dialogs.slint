@@ -79,16 +79,19 @@ export component AddDialog inherits Modal {
         if AppState.add-has-global : CheckBox {
             text: "Własny klucz dla tego konta";
             checked <=> AppState.add-own-client;
+            changed checked => { AppState.add-warning = ""; }
         }
         if (AppState.add-has-global ? AppState.add-own-client : !AppState.add-name-locked) : Field {
             label: "Client ID";
             placeholder: "123-abc.apps.googleusercontent.com";
             value <=> AppState.add-client-id;
+            changed value => { AppState.add-warning = ""; }
         }
         if (AppState.add-has-global ? AppState.add-own-client : !AppState.add-name-locked) : Field {
             label: "Client secret";
             secret: true;
             value <=> AppState.add-client-secret;
+            changed value => { AppState.add-warning = ""; }
         }
         if AppState.add-error != "" : Text {
             text: AppState.add-error;

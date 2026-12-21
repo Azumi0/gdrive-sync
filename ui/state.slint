@@ -40,8 +40,8 @@ export global AppState {
     in property <bool> add-name-locked;
     in property <bool> add-has-global;
     in-out property <bool> add-own-client;
-    // set when the chosen key differs from the account's: the next click switches it and restarts the mount
-    in property <string> add-warning;
+    // set when the chosen key differs from the account's: the next click switches it and restarts the mount; cleared on any input change
+    in-out property <string> add-warning;
 
     // remove dialog
     in property <bool> remove-visible;
