@@ -222,7 +222,7 @@ component AccountItem inherits Rectangle {
                 }
             }
         }
-        if root.item.detail != "" : HorizontalLayout {
+        if root.item.detail != "" || root.item.health == Health.failed : HorizontalLayout {
             padding-left: Theme.space-l;
             padding-right: Theme.space-l;
             spacing: Theme.space-m;

@@ -42,6 +42,8 @@ pub fn health(info: &systemd::UnitInfo) -> Health {
         // Restart=on-failure with RestartSec=10 never trips systemd's start limit, so a dead login
         // (invalid_grant) loops here forever: that is a failure, not "starting".
         ("activating", "auto-restart") => Health::Failed,
+        // ...and between two failed tries it passes through "activating/start": still the same failure, not a new start.
+        ("activating", _) if info.restarts > 0 => Health::Failed,
         ("activating" | "reloading", _) => Health::Starting,
         ("failed", _) => Health::Failed,
         _ => Health::Stopped,
@@ -199,7 +201,7 @@ mod tests {
     use super::*;
 
     fn info(a: &str, s: &str) -> systemd::UnitInfo {
-        systemd::UnitInfo { active: a.into(), sub: s.into() }
+        systemd::UnitInfo { active: a.into(), sub: s.into(), restarts: 0 }
     }
 
     #[test]
@@ -207,6 +209,8 @@ mod tests {
         assert_eq!(health(&info("active", "running")), Health::Running);
         assert_eq!(health(&info("activating", "auto-restart")), Health::Failed);
         assert_eq!(health(&info("activating", "start")), Health::Starting);
+        let looping = systemd::UnitInfo { restarts: 2, ..info("activating", "start") };
+        assert_eq!(health(&looping), Health::Failed);
         assert_eq!(health(&info("failed", "failed")), Health::Failed);
         assert_eq!(health(&info("inactive", "dead")), Health::Stopped);
     }

@@ -6,14 +6,19 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub fn conf_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("RCLONE_CONFIG").filter(|v| !v.is_empty()) {
-        return PathBuf::from(p);
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    conf_path_from(var("RCLONE_CONFIG"), var("XDG_CONFIG_HOME"), &var("HOME").unwrap_or_default())
+}
+
+/// rclone's own lookup: $RCLONE_CONFIG, else the XDG file, else a legacy `~/.rclone.conf` if only that exists
+/// (writing a new XDG file next to it would hide the user's other remotes from rclone).
+fn conf_path_from(rclone_config: Option<PathBuf>, xdg_config: Option<PathBuf>, home: &Path) -> PathBuf {
+    if let Some(p) = rclone_config {
+        return p;
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
-    base.join("rclone").join("rclone.conf")
+    let xdg = xdg_config.unwrap_or_else(|| home.join(".config")).join("rclone").join("rclone.conf");
+    let legacy = home.join(".rclone.conf");
+    if !xdg.exists() && legacy.exists() { legacy } else { xdg }
 }
 
 /// Reads a config file as lossy UTF-8 (tolerating stray non-UTF-8 bytes in unrelated comments/remotes);
@@ -198,6 +203,20 @@ mod tests {
         let err = append_section_to(&p, &new_section("new", "i", "s")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), orig);
+    }
+
+    #[test]
+    fn conf_path_follows_rclone_lookup_order() {
+        let d = tempfile::tempdir().unwrap();
+        let h = d.path();
+        let xdg = h.join(".config/rclone/rclone.conf");
+        assert_eq!(conf_path_from(Some("/x.conf".into()), None, h), PathBuf::from("/x.conf"));
+        assert_eq!(conf_path_from(None, None, h), xdg); // nothing yet: new file in the XDG place
+        std::fs::write(h.join(".rclone.conf"), "").unwrap();
+        assert_eq!(conf_path_from(None, None, h), h.join(".rclone.conf"));
+        std::fs::create_dir_all(xdg.parent().unwrap()).unwrap();
+        std::fs::write(&xdg, "").unwrap();
+        assert_eq!(conf_path_from(None, None, h), xdg);
     }
 
     #[test]

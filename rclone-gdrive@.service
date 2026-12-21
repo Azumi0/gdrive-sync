@@ -12,6 +12,8 @@ Type=notify
 ExecStartPre=-/usr/bin/rm -f %t/rclone-gdrive-%i.sock
 ExecStartPre=-/usr/bin/fusermount3 -uz %h/GoogleDrive/%i
 ExecStartPre=/usr/bin/mkdir -p %h/GoogleDrive/%i
+# The --drive-* flags are hashed into the cache directory name (vfs/<account>{hash}): changing them moves the cache,
+# and unsent files left under the old name are never uploaded. The app checks every <account>{...} directory.
 ExecStart=/usr/bin/rclone mount %i: %h/GoogleDrive/%i \
   --vfs-cache-mode full --vfs-cache-max-size 10G --vfs-cache-max-age 24h \
   --dir-cache-time 5m --poll-interval 1m \

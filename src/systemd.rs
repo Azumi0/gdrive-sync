@@ -76,35 +76,57 @@ pub fn installed_status() -> TemplateStatus {
     installed_status_in(&template_dir())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum InstallAction {
     Unchanged,
     Created,
-    Upgraded,
+    /// The old copy was moved to this path.
+    Upgraded(PathBuf),
+}
+
+/// `.bak`, or `.bak.1`, `.bak.2`, ... when earlier backups exist: a backup (maybe hand-tuned) is never overwritten.
+fn free_backup_path(dir: &Path) -> PathBuf {
+    let base = dir.join("rclone-gdrive@.service.bak");
+    let mut p = base.clone();
+    let mut n = 0;
+    while p.symlink_metadata().is_ok() {
+        n += 1;
+        p = PathBuf::from(format!("{}.{n}", base.display()));
+    }
+    p
 }
 
 /// Installs the template when it is missing, or replaces it when it was written for another app version
 /// (the old copy, possibly tuned by hand, is kept as `.bak`). A copy with the current version is left alone, so
 /// hand edits survive until the next upgrade. A symlink is the user's own arrangement and is never touched.
+/// The new file is written next to it first and renamed into place, so a failed write never leaves half a unit.
 pub fn install_template_in(dir: &Path) -> io::Result<InstallAction> {
     let path = dir.join("rclone-gdrive@.service");
-    let action = match path.symlink_metadata() {
+    let old = match path.symlink_metadata() {
         Ok(m) if m.file_type().is_symlink() => return Ok(InstallAction::Unchanged),
         Ok(_) => {
             let have = std::fs::read_to_string(&path)?;
             if template_version(&have) == template_version(UNIT_TEMPLATE) {
                 return Ok(InstallAction::Unchanged);
             }
-            std::fs::rename(&path, dir.join("rclone-gdrive@.service.bak"))?;
-            InstallAction::Upgraded
+            true
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             std::fs::create_dir_all(dir)?;
-            InstallAction::Created
+            false
         }
         Err(e) => return Err(e),
     };
-    std::fs::write(&path, UNIT_TEMPLATE)?;
+    let tmp = dir.join(".rclone-gdrive@.service.tmp"); // no .service suffix: systemd ignores it
+    std::fs::write(&tmp, UNIT_TEMPLATE)?;
+    let action = if old {
+        let bak = free_backup_path(dir);
+        std::fs::rename(&path, &bak)?;
+        InstallAction::Upgraded(bak)
+    } else {
+        InstallAction::Created
+    };
+    std::fs::rename(&tmp, &path)?;
     Ok(action)
 }
 
@@ -119,8 +141,8 @@ pub fn install_template() -> Result<(), String> {
                 InstallAction::Created => {
                     let _ = std::fs::remove_file(&path);
                 }
-                InstallAction::Upgraded => {
-                    let _ = std::fs::rename(dir.join("rclone-gdrive@.service.bak"), &path);
+                InstallAction::Upgraded(bak) => {
+                    let _ = std::fs::rename(bak, &path);
                 }
                 InstallAction::Unchanged => {}
             }
@@ -134,9 +156,11 @@ pub fn install_template() -> Result<(), String> {
 pub struct UnitInfo {
     pub active: String,
     pub sub: String,
+    /// Automatic restarts since the unit was last started by hand (systemd's NRestarts).
+    pub restarts: u32,
 }
 
-/// Parse `systemctl show -p Id,ActiveState,SubState a b ...` (blocks separated by blank lines).
+/// Parse `systemctl show -p Id,ActiveState,SubState,NRestarts a b ...` (blocks separated by blank lines).
 pub fn parse_show(out: &str) -> HashMap<String, UnitInfo> {
     let mut map = HashMap::new();
     for block in out.split("\n\n") {
@@ -147,6 +171,7 @@ pub fn parse_show(out: &str) -> HashMap<String, UnitInfo> {
                 Some(("Id", v)) => id = v.to_string(),
                 Some(("ActiveState", v)) => info.active = v.to_string(),
                 Some(("SubState", v)) => info.sub = v.to_string(),
+                Some(("NRestarts", v)) => info.restarts = v.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -164,7 +189,7 @@ pub fn states(accounts: &[String]) -> Result<HashMap<String, UnitInfo>, String> 
         return Ok(HashMap::new());
     }
     let units: Vec<String> = accounts.iter().map(|a| unit(a)).collect();
-    let mut args = vec!["show", "-p", "Id,ActiveState,SubState"];
+    let mut args = vec!["show", "-p", "Id,ActiveState,SubState,NRestarts"];
     args.extend(units.iter().map(String::as_str));
     systemctl(&args).map(|o| parse_show(&o))
 }
@@ -190,11 +215,28 @@ pub fn start(account: &str) -> Result<(), String> {
 }
 
 /// Used after a new login; also re-enables an account that had been stopped, since it is being used again.
-pub fn restart(account: &str) -> Result<(), String> {
+/// A running mount is not restarted: that would unmount under open files, and rclone re-reads the token from
+/// rclone.conf by itself once the one it holds stops working.
+pub fn restart_unless_running(account: &str) -> Result<(), String> {
     require_valid_name(account)?;
     install_template()?;
     systemctl(&["enable", &unit(account)])?;
+    if states(&[account.to_string()])?.get(account).is_some_and(|i| i.active == "active") {
+        return Ok(());
+    }
+    let _ = systemctl(&["reset-failed", &unit(account)]);
     systemctl(&["restart", &unit(account)]).map(|_| ())
+}
+
+/// Parse `systemctl show-environment` (`KEY=value` lines; values with special characters come as `$'...'`,
+/// which this keeps verbatim: it only matters for exotic paths).
+pub fn parse_env(out: &str) -> HashMap<String, String> {
+    out.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+/// The systemd user manager's environment, which the mount services inherit; None if it cannot be read.
+pub fn manager_env() -> Option<HashMap<String, String>> {
+    systemctl(&["show-environment"]).ok().map(|o| parse_env(&o))
 }
 
 pub fn disable_now(account: &str) -> Result<(), String> {
@@ -236,11 +278,20 @@ mod tests {
 
     #[test]
     fn parses_multi_unit_show_output() {
-        let out = "Id=rclone-gdrive@a.service\nActiveState=active\nSubState=running\n\nId=rclone-gdrive@b.service\nActiveState=failed\nSubState=failed\n";
+        let out = "Id=rclone-gdrive@a.service\nActiveState=active\nSubState=running\nNRestarts=0\n\nId=rclone-gdrive@b.service\nActiveState=failed\nSubState=failed\nNRestarts=3\n";
         let m = parse_show(out);
-        assert_eq!(m["a"], UnitInfo { active: "active".into(), sub: "running".into() });
+        assert_eq!(m["a"], UnitInfo { active: "active".into(), sub: "running".into(), restarts: 0 });
+        assert_eq!(m["b"].restarts, 3);
         assert_eq!(m["b"].active, "failed");
         assert_eq!(m.len(), 2);
+    }
+
+    #[test]
+    fn parses_manager_environment() {
+        let m = parse_env("HOME=/home/u\nXDG_CACHE_HOME=/c\nEMPTY=\n");
+        assert_eq!(m["HOME"], "/home/u");
+        assert_eq!(m["XDG_CACHE_HOME"], "/c");
+        assert_eq!(m["EMPTY"], "");
     }
 
     #[test]
@@ -273,12 +324,17 @@ mod tests {
         // older version (or none): replaced, old copy kept
         std::fs::write(&f, format!("{VERSION_KEY}0.0.1\n# old\n")).unwrap();
         assert_eq!(installed_status_in(&dir), TemplateStatus::Installed(Some("0.0.1".into())));
-        assert_eq!(install_template_in(&dir).unwrap(), InstallAction::Upgraded);
+        assert_eq!(install_template_in(&dir).unwrap(), InstallAction::Upgraded(bak.clone()));
         assert_eq!(std::fs::read_to_string(&f).unwrap(), UNIT_TEMPLATE);
         assert!(std::fs::read_to_string(&bak).unwrap().contains("# old"));
+        assert!(!dir.join(".rclone-gdrive@.service.tmp").exists());
+        // a second upgrade keeps the first backup
         std::fs::write(&f, "no version line\n").unwrap();
         assert_eq!(installed_status_in(&dir), TemplateStatus::Installed(None));
-        assert_eq!(install_template_in(&dir).unwrap(), InstallAction::Upgraded);
+        let bak1 = dir.join("rclone-gdrive@.service.bak.1");
+        assert_eq!(install_template_in(&dir).unwrap(), InstallAction::Upgraded(bak1.clone()));
+        assert!(std::fs::read_to_string(&bak).unwrap().contains("# old"));
+        assert_eq!(std::fs::read_to_string(&bak1).unwrap(), "no version line\n");
         // a symlink (dangling or pointing to a file) is the user's own arrangement
         std::fs::remove_file(&f).unwrap();
         std::os::unix::fs::symlink(d.path().join("nowhere"), &f).unwrap();
@@ -295,7 +351,7 @@ mod tests {
     #[test]
     fn boundary_rejects_unsafe_account_names() {
         assert!(start("../bad").is_err());
-        assert!(restart("-bad").is_err());
+        assert!(restart_unless_running("-bad").is_err());
         assert!(enable_now("a b").is_err());
         assert!(disable_now("").is_err());
     }

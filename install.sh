@@ -7,6 +7,11 @@ for bin in /usr/bin/rclone /usr/bin/fusermount3; do
   [ -x "$bin" ] || { echo "missing: $bin (required by rclone-gdrive@.service)"; exit 1; }
 done
 command -v systemctl >/dev/null || { echo "missing: systemctl"; exit 1; }
+# The service runs /usr/bin/rclone, so check and use that one, not whatever is first in PATH.
+rclone() { /usr/bin/rclone "$@"; }
+# vfs/queue (upload queue over the rc socket) needs rclone 1.68.2 or newer.
+have=$(rclone version | sed -n '1s/^rclone v\([0-9.]*\).*/\1/p')
+[ "$(printf '%s\n' 1.68.2 "$have" | sort -V | head -1)" = 1.68.2 ] || { echo "rclone $have is too old: 1.68.2 or newer is required"; exit 1; }
 conf=$(rclone config file | tail -1)
 [ -f "$conf" ] || { echo "no rclone config at $conf; run 'rclone config' first"; exit 1; }
 # Same rule as the GUI: the name becomes a systemd instance, a directory and an argument.
@@ -25,12 +30,18 @@ mkdir -p "$unit_dir"
 # a copy with the current version, or a symlink, is left alone.
 src="$(dirname "$0")/rclone-gdrive@.service"
 dest="$unit_dir/rclone-gdrive@.service"
-version() { sed -n 's/^X-GdriveSync-Version=//p; T; q' "$1"; }
+version() { sed -n 's/^X-GdriveSync-Version=//p; T; q' "$1" | tr -d '[:space:]'; }
 if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
   install -m 644 "$src" "$dest"
 elif [ ! -L "$dest" ] && [ "$(version "$dest")" != "$(version "$src")" ]; then
-  mv "$dest" "$dest.bak"
-  install -m 644 "$src" "$dest"
+  # Never overwrite an earlier backup; write the new copy beside it first so a failed copy leaves no half unit.
+  bak="$dest.bak"; n=0
+  while [ -e "$bak" ] || [ -L "$bak" ]; do n=$((n + 1)); bak="$dest.bak.$n"; done
+  tmp="$unit_dir/.rclone-gdrive@.service.tmp"
+  install -m 644 "$src" "$tmp"
+  mv "$dest" "$bak"
+  mv "$tmp" "$dest"
+  echo "old unit kept as $bak"
 fi
 systemctl --user daemon-reload
 for r in "$@"; do
@@ -38,4 +49,5 @@ for r in "$@"; do
   rclone config update "$r" gdrive_sync true --non-interactive >/dev/null
   systemctl --user enable --now "rclone-gdrive@$r.service"
 done
-systemctl --user --no-pager -n 0 status "rclone-gdrive@$1.service"
+# status exits 3 for a unit that is not running; show it anyway instead of failing the script here.
+systemctl --user --no-pager -n 0 status "rclone-gdrive@$1.service" || true

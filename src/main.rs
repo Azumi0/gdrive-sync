@@ -224,7 +224,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.set_add_error(e.into());
                 return;
             }
-            let Some(guard) = try_acquire(&login_running) else { return };
+            // Also held by a removal, so a re-login can never restart a mount that is being removed.
+            let Some(guard) = try_acquire(&login_running) else {
+                st.set_add_error("Trwa inna operacja na koncie — spróbuj za chwilę.".into());
+                return;
+            };
             st.set_add_name(name.as_str().into());
             st.set_add_error("".into());
             st.set_add_busy(true);
@@ -402,16 +406,21 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let w = ui.as_weak();
-        let (busy, wake) = (action_busy.clone(), wake_tx.clone());
+        let (busy, login_running, wake) = (action_busy.clone(), login_running.clone(), wake_tx.clone());
         st.on_remove_confirm(move || {
             let Some(guard) = try_acquire(&busy) else { return };
             let ui = w.upgrade().unwrap();
             let st = ui.global::<AppState>();
-            let name = st.get_remove_name().to_string();
             st.set_remove_visible(false);
+            // A login running meanwhile could restart the mount between the checks and the cache removal.
+            let Some(login_guard) = try_acquire(&login_running) else {
+                show_message(&w, "Nie udało się usunąć konta", "Trwa logowanie — dokończ je albo anuluj i spróbuj ponownie.".into());
+                return;
+            };
+            let name = st.get_remove_name().to_string();
             let (w, wake) = (w.clone(), wake.clone());
             std::thread::spawn(move || {
-                let _guard = guard;
+                let _guards = (guard, login_guard);
                 if let Err(e) = actions::remove_account(&name) {
                     show_message(&w, "Nie udało się usunąć konta", e);
                 }
@@ -453,10 +462,11 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let result = ui.run();
     // Closing the window mid-login must not leave rclone holding the OAuth port (53682) or a token-less account behind:
-    // the login thread kills its child and rolls back when it sees `cancel`.
+    // the login thread kills its child and rolls back when it sees `cancel`. A stop/start/remove already running is
+    // let finish, so the account is not left half-removed.
     cancel.store(true, Ordering::SeqCst);
-    for _ in 0..30 {
-        if !login_running.load(Ordering::SeqCst) {
+    for _ in 0..300 {
+        if !login_running.load(Ordering::SeqCst) && !action_busy.load(Ordering::SeqCst) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
