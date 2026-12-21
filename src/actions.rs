@@ -126,7 +126,7 @@ pub fn add_account(
         return Err(e);
     }
     if created {
-        match systemd::enable_now(name) {
+        match systemd::start(name) {
             Ok(()) => Ok(AddOutcome::Ready),
             Err(error) => Ok(AddOutcome::ServiceError { created: true, error }),
         }
@@ -390,8 +390,7 @@ pub fn pending_uploads(name: &str) -> Pending {
             match pending_in_other_cache_dirs(name, active_dirs.as_ref()) {
                 Pending::Files(0) => Pending::Files(live),
                 Pending::Files(stale) => Pending::Stale(live + stale),
-                Pending::Stale(stale) => Pending::Stale(live + stale),
-                Pending::Unknown(e) => Pending::Unknown(e),
+                unknown => unknown,
             }
         }
         Health::Starting => Pending::Unknown("usługa jest w trakcie uruchamiania".into()),

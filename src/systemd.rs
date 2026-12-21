@@ -257,11 +257,6 @@ fn require_valid_name(account: &str) -> Result<(), String> {
     }
 }
 
-pub fn enable_now(account: &str) -> Result<(), String> {
-    require_valid_name(account)?;
-    systemctl(&["enable", "--now", &unit(account)]).map(|_| ())
-}
-
 pub fn start(account: &str) -> Result<(), String> {
     require_valid_name(account)?;
     install_template()?;
@@ -439,7 +434,6 @@ mod tests {
     fn boundary_rejects_unsafe_account_names() {
         assert!(start("../bad").is_err());
         assert!(restart_unless_running("-bad").is_err());
-        assert!(enable_now("a b").is_err());
         assert!(disable_now("").is_err());
     }
 

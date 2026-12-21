@@ -131,8 +131,8 @@ impl Collector {
             }
         }
         let q = match actions::pending_in_default_cache(name) {
-            Pending::Files(n) | Pending::Stale(n) => Some(n),
-            Pending::Unknown(_) => None,
+            Pending::Files(n) => Some(n),
+            _ => None,
         };
         self.cache_pending.insert(key, (q, Instant::now()));
         q
@@ -149,8 +149,8 @@ impl Collector {
         }
         let q = match rc::fetch_cache_dirs(name) {
             Ok(active_dirs) => match actions::pending_in_other_cache_dirs(name, active_dirs.as_ref()) {
-                Pending::Files(n) | Pending::Stale(n) => Some(n),
-                Pending::Unknown(_) => None,
+                Pending::Files(n) => Some(n),
+                _ => None,
             },
             Err(_) => None,
         };
