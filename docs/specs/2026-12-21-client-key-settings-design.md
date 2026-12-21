@@ -38,7 +38,7 @@ Client ID i Client secret nie są wkompilowane w aplikację (użytkownik podaje 
 
 ### Oznaczenie „stary klucz”
 
-- Konto bez znacznika, którego `client_id` różni się od globalnego, ma przy stanie dopisek „stary klucz — zaloguj ponownie”, a po najechaniu podpowiedź z wyjaśnieniem.
+- Konto bez znacznika, którego `client_id` różni się od globalnego (także konto bez `client_id`, czyli na wbudowanym kliencie rclone), ma w wierszu szczegółów tekst: „Stary klucz OAuth: konto używa poprzedniego klucza globalnego. „Zaloguj ponownie” przełączy je na klucz z Ustawień.” (dopisany po „ · ” do innego szczegółu, np. ostatniej linii logu).
 - Bez ustawionego klucza globalnego nic nie jest oznaczane.
 
 ## Przepływ zmiany klucza przy „Zaloguj ponownie”
@@ -47,29 +47,36 @@ Klucz docelowy: pola formularza (checkbox zaznaczony) albo klucz globalny (odzna
 
 1. Jeśli klucz i znacznik docelowy są takie jak w sekcji konta, wszystko działa jak dziś: `rclone config reconnect`, potem `systemd::restart_unless_running`.
 2. W przeciwnym razie:
-   1. Jeśli usługa działa i ma pliki w kolejce, aplikacja pokazuje to samo potwierdzenie co przy „Zatrzymaj” (przed otwarciem przeglądarki). Odmowa kończy przepływ bez zmian.
+   1. Pierwsze kliknięcie „Zaloguj w przeglądarce” niczego nie zmienia: okno pokazuje ostrzeżenie (usługa zostanie zrestartowana, pliki otwarte w `~/GoogleDrive/<nazwa>` zostaną zamknięte, niewysłane wyślą się po restarcie), a przycisk zmienia się na „Zmień klucz i zaloguj”. Dopiero drugie kliknięcie uruchamia przepływ. (Okno potwierdzenia „Zatrzymaj” nie może się pokazać, gdy okno logowania jest otwarte, a restart nie gubi kolejki, więc nie sprawdzamy jej tutaj.)
    2. Aplikacja zapamiętuje obecne `client_id`, `client_secret` i znacznik.
-   3. Zapisuje klucz i znacznik docelowy przez `rclone config update <name> client_id … client_secret … gdrive_sync_own_client … config_refresh_token=false --non-interactive`. Usunięcie znacznika zapisuje pustą wartość, którą odczyt traktuje jak brak.
+   3. Zapisuje klucz i znacznik docelowy bezpośrednio w `rclone.conf` (nie przez `rclone config update`: secret w argumentach polecenia byłby widoczny w `ps`, a README obiecuje, że tak nie jest). Zapis podmienia plik atomowo (plik tymczasowy `0600` w tym samym katalogu, potem `rename`, dowiązanie symboliczne zapisywane w swój cel), usuwa każde wystąpienie zmienianych kluczy we wszystkich blokach `[nazwa]` i dopisuje nowe za ostatnią linią klucza ostatniego bloku. Brak znacznika albo pusty klucz oznacza usunięcie linii.
    4. Uruchamia `rclone config reconnect`, jak dziś.
-   5. Gdy logowanie się nie uda albo zostanie anulowane, przywraca zapamiętane wartości tym samym `config update` i zwraca błąd (anulowanie zamyka okno jak dziś). Jeśli samo przywrócenie się nie uda, komunikat błędu mówi to wprost, tak jak dziś przy nieudanym wycofaniu nowego konta.
+   5. Gdy logowanie się nie uda albo zostanie anulowane, przywraca zapamiętane wartości tym samym zapisem i zwraca błąd (anulowanie zamyka okno jak dziś). Jeśli samo przywrócenie się nie uda, komunikat błędu mówi to wprost, tak jak dziś przy nieudanym wycofaniu nowego konta.
    6. Po udanym logowaniu restartuje usługę (`systemctl --user restart`) bez względu na to, czy działała. Błąd restartu daje `AddOutcome::ServiceError { created: false, .. }`.
 3. Komunikat `KeptRunning` („Usługa działa dalej na poprzednim logowaniu”) zostaje tylko dla ścieżki z punktu 1.
 
 Dodawanie konta zostaje jak dziś (`append_section` plus `reconnect` plus wycofanie przez `config delete`), poza wyborem klucza i dopisaniem znacznika do `new_section`.
 
-## Do zweryfikowania przy planie
+## Zweryfikowane (rclone v1.69.3, 2026-12-21)
 
-- Czy `rclone config reconnect` zachowuje stary token, gdy autoryzacja się nie uda albo zostanie przerwana. Od tego zależy, czy przywrócenie klucza w kroku 2.5 wystarczy, żeby konto działało dalej.
-- Czy `rclone config update … config_refresh_token=false --non-interactive` na pewno nie uruchamia autoryzacji Drive przy zmianie `client_id`. `install.sh:86` używa tego wzorca, ale tylko dla znacznika.
+- `rclone config reconnect` przerwany (`kill`) albo z odmową w przeglądarce (`error=access_denied`) zostawia `rclone.conf` bez zmian, razem ze starym tokenem. Przywrócenie klucza w kroku 2.5 wystarcza, żeby konto działało dalej.
+- `rclone config update` nie jest używany do klucza (zob. krok 2.3), więc jego zachowanie przy zmianie `client_id` nie ma znaczenia.
 
 ## Testy
 
-- `conf.rs` (jednostkowe): odczyt znacznika, wykrywanie „starego klucza”, odczyt i zapis pliku `settings` (w tym `0600`, brak pliku, uszkodzona zawartość), `new_section` ze znacznikiem i bez.
+- `conf.rs` (jednostkowe): odczyt znacznika, wykrywanie „starego klucza”, przepisywanie sekcji (duplikaty, komentarze, brak sekcji), atomowy zapis `0600` przez dowiązanie symboliczne, `new_section` ze znacznikiem i bez.
+- `settings.rs` (jednostkowe): odczyt i zapis pliku `settings` (w tym `0600`, brak pliku, uszkodzona zawartość).
 - `tests/relogin_with_fake_systemctl.rs` (z fałszywym rclone/systemctl):
-  - zmiana klucza: `config update` przed `reconnect`, restart po sukcesie,
+  - zmiana klucza: nowy klucz w `rclone.conf` przed `reconnect`, restart po sukcesie,
   - anulowanie lub błąd logowania: klucz i znacznik przywrócone, brak restartu,
-  - logowanie bez zmiany klucza: bez `config update`, zachowanie `restart_unless_running` jak dziś.
-- `tests/login_with_fake_rclone.rs`: pierwsze konto zapisuje klucz globalny, kolejne bez checkboxa dostaje klucz globalny.
+  - logowanie bez zmiany klucza: zachowanie `restart_unless_running` jak dziś,
+  - pierwsze konto zapisuje klucz globalny, kolejne go nie nadpisuje.
+- Fałszywy rclone w tym teście dopisuje token zamiast nadpisywać cały plik, żeby asercje o kluczu miały sens.
+
+## README
+
+- „Klient OAuth” i „Użycie”: klucz globalny, checkbox „Własny klucz dla tego konta”, okno Ustawienia, „Zaloguj ponownie” ze zmianą klucza restartuje usługę.
+- „Bezpieczeństwo”: plik `settings` to drugie miejsce, gdzie client secret leży jawnym tekstem (`600`).
 
 ## Poza zakresem
 
