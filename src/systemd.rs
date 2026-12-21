@@ -64,16 +64,11 @@ pub enum TemplateStatus {
 
 pub fn installed_status_in(dir: &Path) -> TemplateStatus {
     let path = dir.join("rclone-gdrive@.service");
+    let ver = || std::fs::read_to_string(&path).ok().and_then(|t| template_version(&t).map(str::to_string));
     match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => TemplateStatus::Missing,
-        Ok(m) if m.file_type().is_symlink() => {
-            let ver = std::fs::read_to_string(&path).ok().and_then(|t| template_version(&t).map(str::to_string));
-            TemplateStatus::Symlink(ver)
-        }
-        Ok(_) => {
-            let ver = std::fs::read_to_string(&path).ok().and_then(|t| template_version(&t).map(str::to_string));
-            TemplateStatus::Installed(ver)
-        }
+        Ok(m) if m.file_type().is_symlink() => TemplateStatus::Symlink(ver()),
+        Ok(_) => TemplateStatus::Installed(ver()),
         Err(e) => TemplateStatus::Error(e.to_string()),
     }
 }

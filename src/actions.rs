@@ -36,6 +36,30 @@ fn check_rclone_available() -> Result<(), String> {
     Ok(())
 }
 
+/// The mount service runs with the systemd user manager's environment, not this process's. If rclone.conf or the
+/// unit directory resolve elsewhere there (e.g. `RCLONE_CONFIG` set only in a shell profile), the account would be
+/// written where the service never looks.
+fn check_service_sees_same_paths() -> Result<(), String> {
+    let env = systemd::manager_env().map_err(|e| format!("nie można odczytać środowiska systemd: {e}"))?;
+    let var = |k: &str| env.get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let home = var("HOME").or_else(|| std::env::var_os("HOME").map(PathBuf::from)).unwrap_or_default();
+    let conf_there = conf::conf_path_from(var("RCLONE_CONFIG"), var("XDG_CONFIG_HOME"), &home);
+    let units_there = var("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")).join("systemd/user");
+    for (what, here, there) in [
+        ("rclone.conf", conf::conf_path(), conf_there),
+        ("katalog usług systemd", systemd::template_dir(), units_there),
+    ] {
+        if here != there {
+            return Err(format!(
+                "{what}: aplikacja widzi {}, a usługi systemd {}. Uruchom aplikację z menu albo przekaż zmienne do systemd: systemctl --user import-environment RCLONE_CONFIG XDG_CONFIG_HOME",
+                here.display(),
+                there.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Add a new account (`creds` = Some) or log an existing one in again (None).
 pub fn add_account(
     name: &str,
@@ -46,11 +70,14 @@ pub fn add_account(
     if !conf::valid_name(name) {
         return Err("nieprawidłowa nazwa konta".into());
     }
-    let created = creds.is_some();
-    if let Some((id, secret)) = creds {
-        if !(conf::valid_cred(&id) && conf::valid_cred(&secret)) {
+    if let Some((id, secret)) = &creds {
+        if !(conf::valid_cred(id) && conf::valid_cred(secret)) {
             return Err("nieprawidłowy Client ID lub Client secret".into());
         }
+    }
+    check_service_sees_same_paths()?;
+    let created = creds.is_some();
+    if let Some((id, secret)) = creds {
         // Checked here, not only in the form: the rollback below deletes the remote, which must never be the user's own.
         if conf::exists(&conf::read_checked()?, name) {
             return Err("konto o takiej nazwie już istnieje w rclone".into());
@@ -133,31 +160,13 @@ fn cache_root_from(get: impl Fn(&str) -> Option<String>) -> Result<PathBuf, Stri
 
 /// Every place the account's cache may be: as this process sees it and as the mount service sees it (the systemd
 /// user manager's environment, which can differ, e.g. XDG_CACHE_HOME set only in a shell profile).
-/// Fails closed if the systemd manager's environment cannot be read.
-fn cache_roots() -> Result<Vec<PathBuf>, String> {
-    let mut roots = vec![cache_root_from(|k| std::env::var(k).ok())?];
-    let env = systemd::manager_env().map_err(|e| format!("nie można odczytać środowiska systemd: {e}"))?;
-    let r = cache_root_from(|k| env.get(k).cloned().or_else(|| if k == "HOME" { std::env::var(k).ok() } else { None }))?;
-    if !roots.contains(&r) {
-        roots.push(r);
-    }
-    Ok(roots)
-}
-
-/// Best-effort cache roots for post-delete cleanup, where we still want to wipe the process's cache even if systemd failed.
-fn best_effort_cache_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Ok(r) = cache_root_from(|k| std::env::var(k).ok()) {
-        roots.push(r);
-    }
-    if let Ok(env) = systemd::manager_env() {
-        if let Ok(r) = cache_root_from(|k| env.get(k).cloned().or_else(|| if k == "HOME" { std::env::var(k).ok() } else { None })) {
-            if !roots.contains(&r) {
-                roots.push(r);
-            }
-        }
-    }
-    roots
+/// An entry is an error when that environment cannot be read: the scan fails closed, the clean-up skips it.
+fn cache_roots() -> Vec<Result<PathBuf, String>> {
+    let own = cache_root_from(|k| std::env::var(k).ok());
+    let service = systemd::manager_env()
+        .map_err(|e| format!("nie można odczytać środowiska systemd: {e}"))
+        .and_then(|env| cache_root_from(|k| env.get(k).cloned().or_else(|| if k == "HOME" { std::env::var(k).ok() } else { None })));
+    if service == own { vec![own] } else { vec![own, service] }
 }
 
 /// The account's directories under `root/sub`. rclone names them `<name>` or, when backend flags are given on the
@@ -240,12 +249,6 @@ fn dirty_and_total(meta_dir: &Path) -> Result<(usize, usize), String> {
     Ok((dirty, total))
 }
 
-/// Files rclone has cached but not uploaded yet (`"Dirty": true` in vfsMeta). Works with the service stopped.
-/// Fails closed: a directory or file that cannot be read or parsed is an error, never "nothing unsent".
-pub fn dirty_files(meta_dir: &Path) -> Result<usize, String> {
-    dirty_and_total(meta_dir).map(|(d, _)| d)
-}
-
 fn same_dir(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -257,7 +260,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 /// Scans an account's cache under `root`, optionally skipping the active mount's own `(vfs, vfsMeta)` directories.
-pub fn pending_in_cache_excluding(
+fn pending_in_cache_excluding(
     root: &Path,
     name: &str,
     exclude_vfs: Option<&Path>,
@@ -292,11 +295,6 @@ pub fn pending_in_cache_excluding(
     scan().unwrap_or_else(Pending::Unknown)
 }
 
-/// The answer for an account whose service is not answering over rc, read from rclone's cache under `root`.
-pub fn pending_in_cache(root: &Path, name: &str) -> Pending {
-    pending_in_cache_excluding(root, name, None, None)
-}
-
 /// The cache answer over every root the account's cache may be in; unknown anywhere is unknown overall.
 pub fn pending_in_default_cache(name: &str) -> Pending {
     pending_in_other_cache_dirs(name, None)
@@ -304,7 +302,7 @@ pub fn pending_in_default_cache(name: &str) -> Pending {
 
 /// Scans every cache root for `name`, optionally excluding the running mount's active `(vfs, vfsMeta)` directories.
 pub fn pending_in_other_cache_dirs(name: &str, active_dirs: Option<&(PathBuf, PathBuf)>) -> Pending {
-    let roots = match cache_roots() {
+    let roots = match cache_roots().into_iter().collect::<Result<Vec<_>, _>>() {
         Ok(r) => r,
         Err(e) => return Pending::Unknown(e),
     };
@@ -353,8 +351,8 @@ pub fn pending_uploads(name: &str) -> Pending {
     }
 }
 
-/// Remove is only allowed when it is certain that nothing is waiting to be uploaded.
-fn may_remove(p: Pending) -> Result<(), String> {
+/// Remove is only allowed when it is certain that nothing is waiting to be uploaded; the error is shown to the user.
+pub fn may_remove(p: Pending) -> Result<(), String> {
     match p {
         Pending::Files(0) => Ok(()),
         Pending::Files(n) => Err(format!(
@@ -413,7 +411,7 @@ impl RemoveSteps for System {
         let _ = std::fs::remove_dir(&mount); // only succeeds when empty
         let _ = std::fs::remove_file(rc::socket_path(name));
         // The account's cache (up to the 10G limit) is useless without the account; nothing in it is unsent (checked before).
-        for root in best_effort_cache_roots() {
+        for root in cache_roots().into_iter().flatten() {
             for sub in ["vfs", "vfsMeta"] {
                 for d in account_dirs(&root, sub, name).unwrap_or_default() {
                     let _ = std::fs::remove_dir_all(d);
@@ -439,6 +437,14 @@ fn remove_with(name: &str, s: &mut impl RemoveSteps) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pending_in_cache(root: &Path, name: &str) -> Pending {
+        pending_in_cache_excluding(root, name, None, None)
+    }
+
+    fn dirty_files(meta_dir: &Path) -> Result<usize, String> {
+        dirty_and_total(meta_dir).map(|(d, _)| d)
+    }
 
     fn write(root: &Path, rel: &str, text: &str) {
         let p = root.join(rel);

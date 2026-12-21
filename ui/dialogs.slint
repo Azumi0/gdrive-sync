@@ -145,12 +145,12 @@ export component RemoveDialog inherits Modal {
         font-weight: 600;
         color: Theme.text;
     }
-    if AppState.remove-queued != 0 : Text {
+    if AppState.remove-warning != "" : Text {
         text: AppState.remove-warning;
         wrap: word-wrap;
         color: Theme.warning;
     }
-    if AppState.remove-queued == 0 : Text {
+    if AppState.remove-warning == "" : Text {
         text: "Usługa zostanie zatrzymana, a konto usunięte z rclone (token logowania znika z rclone.conf). Pliki na Dysku Google i na nim wcześniej wysłane nie są kasowane. Dostęp aplikacji możesz dodatkowo odebrać na myaccount.google.com/permissions.";
         wrap: word-wrap;
         color: Theme.text-muted;
@@ -165,7 +165,7 @@ export component RemoveDialog inherits Modal {
         Button {
             text: "Usuń konto";
             primary: true;
-            enabled: AppState.remove-queued == 0;
+            enabled: AppState.remove-warning == "";
             clicked => { AppState.remove-confirm(); }
         }
     }

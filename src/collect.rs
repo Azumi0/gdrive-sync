@@ -122,8 +122,10 @@ impl Collector {
 
     fn offline_pending(&mut self, name: &str) -> Option<usize> {
         let key = (name.to_string(), false);
+        // Nothing writes to a stopped account's cache, and every action clears this (invalidate_transient),
+        // so a long TTL only spares re-parsing every vfsMeta file.
         if let Some((q, at)) = self.cache_pending.get(&key) {
-            if at.elapsed() < Duration::from_secs(10) {
+            if at.elapsed() < Duration::from_secs(60) {
                 return *q;
             }
         }

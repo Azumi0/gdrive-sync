@@ -25,8 +25,9 @@ case "$FAKE_MODE" in
 esac
 "#;
 
-// Logs every call; `show` reports the unit in $FAKE_ACTIVE, `show-environment` reports HOME,
-// and `disable`/`enable` fail when $FAKE_FAIL_CMD matches $2.
+// Logs every call; `show` reports the unit in $FAKE_ACTIVE, `show-environment` reports this process's HOME,
+// XDG_CONFIG_HOME and RCLONE_CONFIG (or $FAKE_SERVICE_RCLONE_CONFIG when set), and `disable`/`enable` fail
+// when $FAKE_FAIL_CMD matches $2.
 const FAKE_SYSTEMCTL: &str = r#"#!/bin/bash
 echo "$*" >> "$FAKE_LOG"
 if [ "$2" = "$FAKE_FAIL_CMD" ]; then
@@ -36,7 +37,7 @@ fi
 if [ "$2" = show ]; then
   printf 'Id=rclone-gdrive@acc.service\nActiveState=%s\nSubState=x\nNRestarts=0\n' "$FAKE_ACTIVE"
 elif [ "$2" = show-environment ]; then
-  printf 'HOME=%s\n' "$HOME"
+  printf 'HOME=%s\nXDG_CONFIG_HOME=%s\nRCLONE_CONFIG=%s\n' "$HOME" "$XDG_CONFIG_HOME" "${FAKE_SERVICE_RCLONE_CONFIG-$RCLONE_CONFIG}"
 fi
 "#;
 
@@ -94,10 +95,10 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
         assert!(calls.contains("--user restart rclone-gdrive@acc.service"), "{state}: {calls}");
     }
 
-    // Failed re-login: systemd is not touched at all.
+    // Failed re-login: systemd is only read (its environment), nothing is started or restarted.
     let (r, calls) = run("failed", "fail", None);
     assert!(r.unwrap_err().contains("access_denied"));
-    assert_eq!(calls, "", "a failed login must not restart anything");
+    assert_eq!(calls.trim(), "--user show-environment", "a failed login must not restart anything");
 
     // New account where login succeeds but `enable --now` fails: reported as ServiceError (account is saved).
     std::fs::write(&conf_file, "").unwrap();
@@ -113,6 +114,16 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     }
     assert_eq!(actions::remove_account("acc"), Ok(()));
     assert!(!conf::exists(&conf::read(), "acc"));
+
+    // RCLONE_CONFIG set for the app but not for systemd: refused before rclone.conf or systemd are touched,
+    // since the service would read another file and fail forever.
+    std::fs::write(&conf_file, "").unwrap();
+    unsafe { std::env::set_var("FAKE_SERVICE_RCLONE_CONFIG", "") };
+    let (r, calls) = run("inactive", "ok", Some(("id".into(), "secret".into())));
+    assert!(r.as_ref().is_err_and(|e| e.contains("import-environment")), "{r:?}");
+    assert_eq!(calls.trim(), "--user show-environment", "only the environment is read: {calls}");
+    assert_eq!(std::fs::read_to_string(&conf_file).unwrap(), "");
+    unsafe { std::env::remove_var("FAKE_SERVICE_RCLONE_CONFIG") };
 
     // Adding an account when `rclone` is missing from PATH fails cleanly without polluting rclone.conf.
     let empty_bin = d.path().join("empty_bin");

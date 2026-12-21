@@ -5,14 +5,16 @@ use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+fn env_path(k: &str) -> Option<PathBuf> {
+    std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
 pub fn conf_path() -> PathBuf {
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    conf_path_from(var("RCLONE_CONFIG"), var("XDG_CONFIG_HOME"), &var("HOME").unwrap_or_default())
+    conf_path_from(env_path("RCLONE_CONFIG"), env_path("XDG_CONFIG_HOME"), &env_path("HOME").unwrap_or_default())
 }
 
 fn conf_path_checked() -> Result<PathBuf, String> {
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let (rc, xdg, home) = (var("RCLONE_CONFIG"), var("XDG_CONFIG_HOME"), var("HOME"));
+    let (rc, xdg, home) = (env_path("RCLONE_CONFIG"), env_path("XDG_CONFIG_HOME"), env_path("HOME"));
     if rc.is_none() && xdg.is_none() && home.is_none() {
         return Err("brak zmiennej HOME: nie można ustalić położenia rclone.conf".into());
     }
@@ -21,7 +23,7 @@ fn conf_path_checked() -> Result<PathBuf, String> {
 
 /// rclone's own lookup: $RCLONE_CONFIG, else the XDG file, else a legacy `~/.rclone.conf` if only that exists
 /// (writing a new XDG file next to it would hide the user's other remotes from rclone).
-fn conf_path_from(rclone_config: Option<PathBuf>, xdg_config: Option<PathBuf>, home: &Path) -> PathBuf {
+pub fn conf_path_from(rclone_config: Option<PathBuf>, xdg_config: Option<PathBuf>, home: &Path) -> PathBuf {
     if let Some(p) = rclone_config {
         return p;
     }

@@ -39,9 +39,10 @@ fn try_acquire(flag: &Arc<AtomicBool>) -> Option<BusyGuard> {
 }
 
 fn try_acquire_action(flag: &Arc<AtomicBool>, ui: &AppWindow) -> Option<BusyGuard> {
-    flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).ok().map(|_| {
+    try_acquire(flag).map(|mut g| {
         ui.global::<AppState>().set_action_busy(true);
-        BusyGuard { flag: flag.clone(), ui: Some(ui.as_weak()) }
+        g.ui = Some(ui.as_weak());
+        g
     })
 }
 
@@ -426,34 +427,14 @@ fn main() -> Result<(), slint::PlatformError> {
             std::thread::spawn(move || {
                 let _guard = guard;
                 // Asked live (covering active RC, stale cache dirs, and stopped/failed cache scan); remove_account re-checks again.
-                let (queued, warning) = match actions::pending_uploads(&name) {
-                    Pending::Files(0) => (0, String::new()),
-                    Pending::Files(n) => (
-                        i32::try_from(n).unwrap_or(i32::MAX),
-                        format!(
-                            "Nie można teraz usunąć konta: {} na Dysk. Zatrzymanie usługi nie kończy wysyłania, a po usunięciu konta te pliki nigdy nie trafiłyby na Dysk. Poczekaj, aż kolejka się opróżni.",
-                            actions::polish_waiting(n)
-                        ),
-                    ),
-                    Pending::Stale(n) => (
-                        i32::try_from(n).unwrap_or(i32::MAX),
-                        format!(
-                            "Nie można teraz usunąć konta: {} w innym katalogu cache rclone (np. sprzed zmiany flag mountu lub w innym $XDG_CACHE_HOME). Bieżąca usługa nie wyśle ich sama — sprawdź pamięć podręczną rclone przed usunięciem konta.",
-                            actions::polish_waiting(n)
-                        ),
-                    ),
-                    Pending::Unknown(e) => (
-                        -1,
-                        format!("Nie można teraz usunąć konta: nie udało się sprawdzić kolejki wysyłania ({e})."),
-                    ),
-                };
+                // Empty = removal allowed; otherwise the same reason remove_account would give.
+                let warning = actions::may_remove(actions::pending_uploads(&name)).err().unwrap_or_default();
                 let _ = w.upgrade_in_event_loop(move |ui| {
                     let st = ui.global::<AppState>();
                     if any_modal_open(&st) {
                         return;
                     }
                     st.set_remove_name(name.into());
-                    st.set_remove_queued(queued);
                     st.set_remove_warning(warning.into());
                     st.set_remove_visible(true);
                 });
