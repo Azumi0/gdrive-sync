@@ -47,6 +47,14 @@ export global AppState {
     in property <string> stop-name;
     in property <int> stop-queued;
 
+    // about / info dialog
+    in-out property <bool> info-visible;
+    in property <string> app-name;
+    in property <string> app-version;
+    in property <string> app-repo;
+    in property <string> unit-version;
+    callback info-open();
+
     in property <bool> message-visible;
     in property <string> message-title;
     in property <string> message-text;

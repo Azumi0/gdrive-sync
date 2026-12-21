@@ -42,6 +42,8 @@ pub fn health(info: &systemd::UnitInfo) -> Health {
 pub struct Collector {
     // Filled by short-lived threads: `rclone config userinfo` is a network call and must not stall the poll.
     emails: Arc<Mutex<HashMap<String, (String, Instant)>>>,
+    // journalctl is a process per call; the last log line of a failed unit does not change every 2 s.
+    logs: HashMap<String, (String, Instant)>,
 }
 
 impl Collector {
@@ -54,7 +56,8 @@ impl Collector {
         names
             .into_iter()
             .map(|name| {
-                let h = infos.get(&name).map(health).unwrap_or(Health::Stopped);
+                // If systemd cannot be read, the real state is unknown: say so loudly instead of "stopped".
+                let h = if problem.is_empty() { infos.get(&name).map(health).unwrap_or(Health::Stopped) } else { Health::Failed };
                 let (transfers, rc_ok) = if h == Health::Running {
                     match rc::fetch_transfers(&name) {
                         Ok(t) => (t, true),
@@ -65,7 +68,7 @@ impl Collector {
                 };
                 let detail = match h {
                     _ if !problem.is_empty() => problem.clone(),
-                    Health::Failed | Health::Starting => systemd::last_log_line(&name),
+                    Health::Failed | Health::Starting => self.log_line(&name),
                     Health::Running if !rc_ok => "brak połączenia ze stanem rclone".into(),
                     _ => String::new(),
                 };
@@ -73,6 +76,17 @@ impl Collector {
                 Account { name, email, health: h, detail, transfers, rc_ok }
             })
             .collect()
+    }
+
+    fn log_line(&mut self, name: &str) -> String {
+        if let Some((l, at)) = self.logs.get(name) {
+            if at.elapsed() < Duration::from_secs(10) {
+                return l.clone();
+            }
+        }
+        let l = systemd::last_log_line(name);
+        self.logs.insert(name.to_string(), (l.clone(), Instant::now()));
+        l
     }
 
     /// Looked up through rclone once, in the background, then cached; failures are retried after a minute.

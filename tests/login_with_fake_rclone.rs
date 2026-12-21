@@ -6,9 +6,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-const FAKE: &str = r#"#!/bin/sh
+const FAKE: &str = r#"#!/bin/bash
 printf 'Use web browser?\ny/n> '
-read answer
+read -t 5 answer || exit 3
 echo "NOTICE: go to http://127.0.0.1:53682/auth?state=abc" >&2
 case "$FAKE_MODE" in
   ok) printf '[acc]\ntype = drive\ntoken = {"a":1}\n' > "$RCLONE_CONFIG" ;;

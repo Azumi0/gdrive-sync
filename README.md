@@ -41,7 +41,7 @@ Upewnij się, że `~/.local/bin` jest w `PATH`. Uruchom `gdrive-sync` albo wybie
 1. **Dodaj konto**: podaj nazwę (litery, cyfry, `_`, `-`), Client ID i Client secret, kliknij „Zaloguj w przeglądarce” i zezwól na dostęp. Aplikacja zapisuje konto w `~/.config/rclone/rclone.conf`, instaluje szablon usługi i włącza usługę. Pliki pojawiają się w `~/GoogleDrive/<nazwa>`. Dla drugiego konta Client ID i secret są podpowiadane.
 2. **Okno główne**: liczba kont, stan każdego z nich (działa / uruchamianie / zatrzymane / błąd z ostatnią linią logu), liczba plików w kolejce i lista przesyłanych plików z postępem. Lista odświeża się co 2 s.
 3. **Przyciski przy koncie** (każdy ma podpowiedź po najechaniu, także gdy jest nieaktywny): zatrzymaj/uruchom usługę, otwórz folder, zaloguj ponownie, usuń konto. „Zatrzymaj” wyłącza też start po zalogowaniu (`systemctl --user disable --now`), a „Uruchom” go przywraca (`enable --now`). Gdy w kolejce są pliki, zatrzymanie wymaga potwierdzenia. Przy koncie w stanie „błąd” przycisk „Kopiuj prompt diagnostyczny” kopiuje do schowka gotowy prompt dla Claude Code (ścieżki, komendy, ostatnie linie logu rclone, bez sekretów).
-4. **Usuń konto** zatrzymuje usługę i kasuje konto z rclone (razem z tokenem). Pliki na Dysku nie są ruszane. Dostęp aplikacji możesz dodatkowo odebrać na [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
+4. **Usuń konto** zatrzymuje usługę i kasuje konto z rclone (razem z tokenem). Pliki na Dysku nie są ruszane. Usunięcie jest odmawiane, dopóki czekają niewysłane pliki albo nie da się tego sprawdzić; po usunięciu kasowany jest też cache rclone tego konta. Dostęp aplikacji możesz dodatkowo odebrać na [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
 
 Kolejka wysyłania:
 
@@ -51,6 +51,8 @@ Kolejka wysyłania:
 ## Które konta pokazuje okno
 
 Tylko te, które sama dodała (sekcja w `rclone.conf` ze znacznikiem `gdrive_sync = true`). Twoje własne remote'y Google Drive w `rclone.conf` są ignorowane: nie pojawiają się na liście i nie da się ich z okna usunąć.
+
+Konto utworzone wcześniej (starszą wersją aplikacji albo ręcznie) wpuścisz do okna tak: `rclone config update NAZWA gdrive_sync true --non-interactive` (nie zmienia usługi; `./install.sh NAZWA` robi to samo i dodatkowo ją włącza).
 
 ## Bez okna (tylko terminal)
 
@@ -62,7 +64,7 @@ systemctl --user disable --now rclone-gdrive@nazwa1
 
 ## Ustawienia mountu
 
-W [`rclone-gdrive@.service`](rclone-gdrive@.service): `--vfs-cache-max-size 10G`, `--vfs-cache-max-age 24h`, `--dir-cache-time 5m`, `--poll-interval 1m` (zmiany z Dysku widać po ok. minucie), `--drive-use-trash=true` oraz `--drive-export-formats desktop` (Dokumenty/Arkusze Google jako skróty otwierane w przeglądarce). Aplikacja instaluje ten plik tylko wtedy, gdy go jeszcze nie ma, więc ręczne zmiany w zainstalowanej kopii (`~/.config/systemd/user/`) nie są nadpisywane; żeby wziąć nowszy szablon, usuń tę kopię i dodaj konto albo uruchom istniejące (aplikacja zainstaluje szablon na nowo). Po zmianie pliku zainstaluj go ponownie ręcznie: skopiuj do `~/.config/systemd/user/`, `systemctl --user daemon-reload`, `systemctl --user restart 'rclone-gdrive@*'`).
+W [`rclone-gdrive@.service`](rclone-gdrive@.service): `--vfs-cache-max-size 10G`, `--vfs-cache-max-age 24h`, `--dir-cache-time 5m`, `--poll-interval 1m` (zmiany z Dysku widać po ok. minucie), `--drive-use-trash=true` oraz `--drive-export-formats desktop` (Dokumenty/Arkusze Google jako skróty otwierane w przeglądarce). Szablon ma numer wersji (`X-GdriveSync-Version` w pliku), zawsze taki sam jak wersja aplikacji w `Cargo.toml`; pilnuje tego test. Gdy zainstalowana kopia ma inny numer albo żadnego, aplikacja (i `install.sh`) podmienia ją, a starą zostawia jako `rclone-gdrive@.service.bak`, więc Twoje ręczne zmiany można stamtąd przenieść. Kopia z aktualnym numerem nigdy nie jest ruszana, a dowiązanie symboliczne traktuję jako Twoją własną aranżację. Już działające usługi biorą nową definicję dopiero po restarcie. Wersję aplikacji i zainstalowanego szablonu pokazuje przycisk (i) w oknie. Cache rclone jest szukany w `~/.cache/rclone` (albo `$XDG_CACHE_HOME/rclone`); jeśli dopiszesz do usługi własne `--cache-dir`, ochrona przed usunięciem niewysłanych plików go nie zobaczy, więc unikaj tego albo usuwaj konta ręcznie. Po własnej zmianie pliku zainstaluj go ręcznie: skopiuj do `~/.config/systemd/user/`, `systemctl --user daemon-reload`, `systemctl --user restart 'rclone-gdrive@*'`).
 
 Przed startem usługa odmontowuje martwy punkt montowania i usuwa stary socket po awarii. Bez tego restart po `kill -9` kończył się błędem.
 
@@ -81,7 +83,7 @@ cargo test
 
 Testy: klient rc (odpowiedzi zwykłe i `chunked`, mapowanie kolejki na listę), parsowanie i zapis `rclone.conf`, walidacja nazw, stany usług systemd, wykrywanie pytań i adresu logowania rclone, stan `auto-restart` jako błąd, wykrywanie niewysłanych plików w cache, instalacja szablonu bez nadpisywania oraz test logowania (sukces, błąd, anulowanie) z atrapą `rclone` w PATH.
 
-Przed publikacją sprawdzono ręcznie na prawdziwym systemd i rclone, z lokalnym katalogiem zamiast Google: start i restart usługi po `kill -9`, wznowienie kolejki po restarcie, lista plików z postępem w oknie, dodanie konta z atrapą logowania, usunięcie konta i wycofanie anulowanego logowania.
+Sprawdzono ręcznie na prawdziwym systemd i rclone, z lokalnym katalogiem zamiast Google (ten przebieg dotyczył wersji sprzed poprawek z code review: znacznika kont, skanu cache dla zatrzymanych kont i instalacji szablonu tylko gdy go brak; po nich działają testy automatyczne, ale ręcznie na systemd nie powtórzono): start i restart usługi po `kill -9`, wznowienie kolejki po restarcie, lista plików z postępem w oknie, dodanie konta z atrapą logowania, usunięcie konta i wycofanie anulowanego logowania.
 
 **Nie sprawdzono** z prawdziwym Dyskiem Google: logowania OAuth (adres, zgody, zapis tokenu), pobierania adresu e-mail konta, działania `--drive-export-formats desktop` i zachowania przy limitach API. Pierwsze podłączenie konta traktuj jako test.
 
@@ -91,3 +93,7 @@ Przed publikacją sprawdzono ręcznie na prawdziwym systemd i rclone, z lokalnym
 - **Stan „błąd”, `not found in /etc/mtab` lub `File exists`**: martwy punkt montowania. Usługa sama próbuje go odmontować przy starcie; ręcznie: `fusermount3 -uz ~/GoogleDrive/<konto>`.
 - **Logi usługi**: `journalctl --user -u rclone-gdrive@<konto> -f`.
 - **Pliki czekają w kolejce i nie znikają**: sprawdź stan i logi usługi; kolejka rusza dopiero, gdy konto działa.
+
+## Licencja i repozytorium
+
+MIT, zob. [LICENSE](LICENSE). Kod: https://github.com/Azumi0/gdrive-sync (ten sam adres pokazuje przycisk (i) w oknie, bierze go z `repository` w `Cargo.toml`).

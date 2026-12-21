@@ -38,10 +38,6 @@ fn get<'a>(s: &'a Section, key: &str) -> Option<&'a str> {
     s.1.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
 
-pub fn drive_remotes(text: &str) -> Vec<String> {
-    sections(text).iter().filter(|s| get(s, "type") == Some("drive")).map(|s| s.0.clone()).collect()
-}
-
 /// Key written into every section this app creates. Remotes without it (the user's own) are never listed,
 /// started, or deleted by the GUI.
 pub const MARKER: &str = "gdrive_sync";
@@ -107,8 +103,8 @@ mod tests {
     const CONF: &str = "[one]\ntype = drive\nclient_id = id1\nclient_secret = sec1\ntoken = {\"a\":1}\n\n[local]\ntype = alias\nremote = /tmp\n\n[two]\ntype = drive\nscope = drive\n";
 
     #[test]
-    fn finds_only_drive_remotes_and_tokens() {
-        assert_eq!(drive_remotes(CONF), vec!["one", "two"]);
+    fn finds_tokens_and_existing_client() {
+        assert!(managed_remotes(CONF).is_empty()); // no marker: not ours
         assert!(has_token(CONF, "one"));
         assert!(!has_token(CONF, "two"));
         assert!(exists(CONF, "local") && !exists(CONF, "nope"));
@@ -143,7 +139,8 @@ mod tests {
         unsafe { std::env::set_var("RCLONE_CONFIG", &p) };
         append_section(&new_section("new", "i", "s")).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
-        assert_eq!(drive_remotes(&text), vec!["old", "new"]);
+        assert!(exists(&text, "old"));
+        assert_eq!(managed_remotes(&text), vec!["new"]);
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
         unsafe { std::env::remove_var("RCLONE_CONFIG") };
     }

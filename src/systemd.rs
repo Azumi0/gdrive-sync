@@ -31,22 +31,54 @@ fn systemctl(args: &[&str]) -> Result<String, String> {
     run("systemctl", &a)
 }
 
-/// Writes the template only when it is missing: an installed copy may have been tuned by hand
-/// (see "Ustawienia mountu" in the README) and must not be silently reverted.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION_KEY: &str = "X-GdriveSync-Version=";
+
+/// The version a unit file was written for (`X-GdriveSync-Version=` in [Unit]); None for files without one.
+pub fn template_version(text: &str) -> Option<&str> {
+    text.lines().find_map(|l| l.strip_prefix(VERSION_KEY)).map(str::trim)
+}
+
+fn template_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/systemd/user")
+}
+
+/// What is installed: Some(None) = a file without a version line, None = no file.
+pub fn installed_version() -> Option<Option<String>> {
+    let text = std::fs::read_to_string(template_dir().join("rclone-gdrive@.service")).ok()?;
+    Some(template_version(&text).map(str::to_string))
+}
+
+/// Installs the template when it is missing, or replaces it when it was written for another app version
+/// (the old copy, possibly tuned by hand, is kept as `.bak`). A copy with the current version is left alone, so
+/// hand edits survive until the next upgrade. A symlink is the user's own arrangement and is never touched.
+/// Returns whether the file was written.
 pub fn install_template_in(dir: &Path) -> io::Result<bool> {
     let path = dir.join("rclone-gdrive@.service");
-    if path.exists() {
-        return Ok(false);
+    match path.symlink_metadata() {
+        Ok(m) if m.file_type().is_symlink() => return Ok(false),
+        Ok(_) => {
+            let have = std::fs::read_to_string(&path)?;
+            if template_version(&have) == template_version(UNIT_TEMPLATE) {
+                return Ok(false);
+            }
+            std::fs::rename(&path, dir.join("rclone-gdrive@.service.bak"))?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir_all(dir)?,
+        Err(e) => return Err(e),
     }
-    std::fs::create_dir_all(dir)?;
     std::fs::write(&path, UNIT_TEMPLATE)?;
     Ok(true)
 }
 
-pub fn install_template() -> io::Result<()> {
-    let dir = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/systemd/user");
-    if install_template_in(&dir)? {
-        systemctl(&["daemon-reload"]).map_err(io::Error::other)?;
+pub fn install_template() -> Result<(), String> {
+    let dir = template_dir();
+    if install_template_in(&dir).map_err(|e| format!("nie można zainstalować usługi systemd: {e}"))? {
+        if let Err(e) = systemctl(&["daemon-reload"]) {
+            // Without this the next call would see the file, skip the reload, and the unit would never load.
+            let _ = std::fs::remove_file(dir.join("rclone-gdrive@.service"));
+            return Err(format!("systemd nie przeładował usług: {e}"));
+        }
     }
     Ok(())
 }
@@ -95,14 +127,14 @@ pub fn enable_now(account: &str) -> Result<(), String> {
 }
 
 pub fn start(account: &str) -> Result<(), String> {
-    install_template().map_err(|e| format!("nie można zainstalować usługi systemd: {e}"))?;
+    install_template()?;
     let _ = systemctl(&["reset-failed", &unit(account)]);
     systemctl(&["enable", "--now", &unit(account)]).map(|_| ())
 }
 
 /// Used after a new login; also re-enables an account that had been stopped, since it is being used again.
 pub fn restart(account: &str) -> Result<(), String> {
-    install_template().map_err(|e| format!("nie można zainstalować usługi systemd: {e}"))?;
+    install_template()?;
     systemctl(&["enable", &unit(account)])?;
     systemctl(&["restart", &unit(account)]).map(|_| ())
 }
@@ -158,14 +190,34 @@ mod tests {
     }
 
     #[test]
-    fn template_is_installed_once_and_never_overwritten() {
+    fn template_version_is_the_app_version() {
+        assert_eq!(template_version(UNIT_TEMPLATE), Some(APP_VERSION), "bump X-GdriveSync-Version in rclone-gdrive@.service together with Cargo.toml");
+        assert_eq!(template_version("[Unit]\nDescription=x\n"), None);
+    }
+
+    #[test]
+    fn template_is_installed_upgraded_with_backup_and_otherwise_left_alone() {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("user");
-        assert!(install_template_in(&dir).unwrap());
         let f = dir.join("rclone-gdrive@.service");
-        std::fs::write(&f, "# tuned by hand\n").unwrap();
+        let bak = dir.join("rclone-gdrive@.service.bak");
+        assert!(install_template_in(&dir).unwrap());
+        // same version, tuned by hand: untouched
+        let tuned = format!("{VERSION_KEY}{APP_VERSION}\n# tuned by hand\n");
+        std::fs::write(&f, &tuned).unwrap();
         assert!(!install_template_in(&dir).unwrap());
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), "# tuned by hand\n");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), tuned);
+        // older version (or none): replaced, old copy kept
+        std::fs::write(&f, format!("{VERSION_KEY}0.0.1\n# old\n")).unwrap();
+        assert!(install_template_in(&dir).unwrap());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), UNIT_TEMPLATE);
+        assert!(std::fs::read_to_string(&bak).unwrap().contains("# old"));
+        std::fs::write(&f, "no version line\n").unwrap();
+        assert!(install_template_in(&dir).unwrap());
+        // a symlink is the user's own arrangement
+        std::fs::remove_file(&f).unwrap();
+        std::os::unix::fs::symlink(d.path().join("nowhere"), &f).unwrap();
+        assert!(!install_template_in(&dir).unwrap());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 import { Button, ListView, ProgressIndicator } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { AppState, AccountRow, TransferRow, Health, TransferKind } from "state.slint";
-import { AddDialog, RemoveDialog, StopDialog, MessageDialog } from "dialogs.slint";
+import { AddDialog, RemoveDialog, StopDialog, InfoDialog, MessageDialog } from "dialogs.slint";
 
 export { AppState, AccountRow, TransferRow, Health, TransferKind }
 
@@ -188,7 +188,7 @@ component AccountItem inherits Rectangle {
                 width: 128px;
                 spacing: 2px;
                 alignment: end;
-                if root.item.health == Health.running || root.item.health == Health.starting : IconButton {
+                if root.item.health != Health.stopped : IconButton {
                     icon: @image-url("icons/stop.svg");
                     tip: root.item.queued > 0 ? "Zatrzymaj usługę (zapytam o potwierdzenie: w kolejce są pliki)" : "Zatrzymaj usługę (nie wystartuje po zalogowaniu)";
                     clicked => { root.halt(); }
@@ -340,12 +340,23 @@ export component AppWindow inherits Window {
                         color: Theme.text-muted;
                     }
                 }
-                VerticalLayout {
-                    alignment: start;
-                    Button {
-                        text: "Dodaj konto";
-                        primary: true;
-                        clicked => { AppState.add-open(); }
+                HorizontalLayout {
+                    spacing: Theme.space-s;
+                    VerticalLayout {
+                        alignment: start;
+                        IconButton {
+                            icon: @image-url("icons/info.svg");
+                            tip: "O aplikacji: wersja, repozytorium";
+                            clicked => { AppState.info-open(); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: start;
+                        Button {
+                            text: "Dodaj konto";
+                            primary: true;
+                            clicked => { AppState.add-open(); }
+                        }
                     }
                 }
             }
@@ -429,5 +440,6 @@ export component AppWindow inherits Window {
     if AppState.add-visible : AddDialog { }
     if AppState.remove-visible : RemoveDialog { }
     if AppState.stop-visible : StopDialog { }
+    if AppState.info-visible : InfoDialog { }
     if AppState.message-visible : MessageDialog { }
 }

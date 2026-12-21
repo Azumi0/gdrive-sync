@@ -1,5 +1,8 @@
 [Unit]
 Description=rclone mount of Google Drive remote %i
+# Same number as the app version in Cargo.toml (a test checks it). The app replaces an installed copy
+# with a different number (the old one is kept as .bak); a copy with the same number is never touched.
+X-GdriveSync-Version=0.1.0
 
 [Service]
 Type=notify

@@ -14,8 +14,8 @@ slint::include_modules!();
 thread_local! {
     // UI-thread only; the poller thread reaches them through upgrade_in_event_loop.
     static MODELS: RefCell<Option<(Rc<VecModel<AccountRow>>, Rc<VecModel<TransferRow>>)>> = const { RefCell::new(None) };
-    // Pending uploads per account from the latest poll (None = running but rclone does not answer).
-    static QUEUES: RefCell<Vec<(String, Option<usize>)>> = const { RefCell::new(Vec::new()) };
+    // Pending uploads per account from the latest poll, only to show a number in the remove dialog.
+    static QUEUES: RefCell<Vec<(String, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Update a list model row by row. `set_vec` would rebuild every row, and a rebuilt row loses its
@@ -74,9 +74,7 @@ fn apply(ui: &AppWindow, accounts: Vec<Account>) {
     }
     transfers.sort_by_key(|(o, _)| *o);
     st.set_summary_queued(accounts.iter().map(pending).sum::<usize>().to_string().into());
-    QUEUES.with(|q| {
-        *q.borrow_mut() = accounts.iter().map(|a| (a.name.clone(), (a.health != Sys::Running || a.rc_ok).then(|| pending(a)))).collect()
-    });
+    QUEUES.with(|q| *q.borrow_mut() = accounts.iter().map(|a| (a.name.clone(), pending(a))).collect());
     MODELS.with(|m| {
         if let Some((am, tm)) = m.borrow().as_ref() {
             sync(am, rows);
@@ -118,6 +116,26 @@ fn main() -> Result<(), slint::PlatformError> {
     st.set_accounts(accounts_model.clone().into());
     st.set_transfers(transfers_model.clone().into());
     st.set_summary_queued("0".into());
+    st.set_app_name(env!("CARGO_PKG_NAME").into());
+    st.set_app_version(systemd::APP_VERSION.into());
+    st.set_app_repo(env!("CARGO_PKG_REPOSITORY").into());
+    {
+        let w = ui.as_weak();
+        st.on_info_open(move || {
+            let ui = w.upgrade().unwrap();
+            let st = ui.global::<AppState>();
+            st.set_unit_version(
+                match systemd::installed_version() {
+                    None => "jeszcze nie zainstalowany (instaluje się przy dodaniu pierwszego konta)".to_string(),
+                    Some(Some(v)) if v == systemd::APP_VERSION => format!("{v} (aktualny)"),
+                    Some(Some(v)) => format!("{v} (inny niż aplikacja; zostanie podmieniony przy następnym dodaniu lub uruchomieniu konta, stara kopia trafi do .bak)"),
+                    Some(None) => "bez numeru wersji (zostanie podmieniony przy następnym dodaniu lub uruchomieniu konta, stara kopia trafi do .bak)".to_string(),
+                }
+                .into(),
+            );
+            st.set_info_visible(true);
+        });
+    }
     MODELS.with(|m| *m.borrow_mut() = Some((accounts_model, transfers_model)));
 
     let cancel = Arc::new(AtomicBool::new(false));
@@ -234,17 +252,22 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let w = ui.as_weak();
         st.on_stop(move |name| {
-            let ui = w.upgrade().unwrap();
-            let st = ui.global::<AppState>();
-            // Not in the list yet (first poll still pending) counts as unknown, like an rc that does not answer.
-            let queued = QUEUES.with(|q| q.borrow().iter().find(|(n, _)| n.as_str() == name.as_str()).and_then(|e| e.1));
-            if queued == Some(0) {
-                stop_in_background(&w, name.to_string());
-            } else {
-                st.set_stop_name(name);
-                st.set_stop_queued(queued.map_or(-1, |n| n as i32));
-                st.set_stop_visible(true);
-            }
+            let (w, name) = (w.clone(), name.to_string());
+            std::thread::spawn(move || {
+                // Asked at click time, not taken from the last poll: the answer is current, and it also covers
+                // starting/failed accounts (cache scan) and the case where rclone does not answer (-1).
+                let queued = match actions::pending_uploads(&name) {
+                    actions::Pending::Files(0) => return stop_in_background(&w, name),
+                    actions::Pending::Files(n) => n as i32,
+                    actions::Pending::Unknown(_) => -1,
+                };
+                let _ = w.upgrade_in_event_loop(move |ui| {
+                    let st = ui.global::<AppState>();
+                    st.set_stop_name(name.into());
+                    st.set_stop_queued(queued);
+                    st.set_stop_visible(true);
+                });
+            });
         });
     }
     {
@@ -277,7 +300,7 @@ fn main() -> Result<(), slint::PlatformError> {
         st.on_remove_ask(move |name| {
             let ui = w.upgrade().unwrap();
             let st = ui.global::<AppState>();
-            let queued = QUEUES.with(|q| q.borrow().iter().find(|(n, _)| n.as_str() == name.as_str()).and_then(|e| e.1).unwrap_or(0));
+            let queued = QUEUES.with(|q| q.borrow().iter().find(|(n, _)| n.as_str() == name.as_str()).map(|e| e.1).unwrap_or(0));
             st.set_remove_name(name);
             st.set_remove_queued(queued as i32);
             st.set_remove_visible(true);

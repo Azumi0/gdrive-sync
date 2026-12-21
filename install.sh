@@ -9,14 +9,27 @@ done
 conf=$(rclone config file | tail -1)
 [ -f "$conf" ] || { echo "no rclone config at $conf; run 'rclone config' first"; exit 1; }
 # Same rule as the GUI: the name becomes a systemd instance, a directory and an argument.
+remotes=$(rclone listremotes)
 for r in "$@"; do
   [[ "$r" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ ]] || { echo "bad remote name '$r' (letters, digits, _ and -, max 32)"; exit 1; }
-  rclone listremotes | grep -qx "$r:" || { echo "no remote '$r' in rclone config"; exit 1; }
+  grep -qx "$r:" <<<"$remotes" || { echo "no remote '$r' in rclone config"; exit 1; }
+  section=$(rclone config show "$r")
+  grep -q '^type = drive$' <<<"$section" || { echo "'$r' is not a Google Drive remote"; exit 1; }
+  grep -q '^token = ' <<<"$section" || { echo "'$r' has no token yet; finish 'rclone config reconnect $r:' first"; exit 1; }
 done
 chmod 600 "$conf"
 mkdir -p ~/.config/systemd/user
-# Keep a unit you have tuned by hand (same as the GUI).
-[ -e ~/.config/systemd/user/rclone-gdrive@.service ] || install -m 644 "$(dirname "$0")/rclone-gdrive@.service" ~/.config/systemd/user/
+# Same rule as the GUI: install when missing; replace when written for another version (old copy kept as .bak);
+# a copy with the current version, or a symlink, is left alone.
+src="$(dirname "$0")/rclone-gdrive@.service"
+dest=~/.config/systemd/user/rclone-gdrive@.service
+version() { sed -n 's/^X-GdriveSync-Version=//p' "$1" | head -1; }
+if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+  install -m 644 "$src" "$dest"
+elif [ ! -L "$dest" ] && [ "$(version "$dest")" != "$(version "$src")" ]; then
+  mv "$dest" "$dest.bak"
+  install -m 644 "$src" "$dest"
+fi
 systemctl --user daemon-reload
 for r in "$@"; do
   # The marker makes the remote visible to the GUI.

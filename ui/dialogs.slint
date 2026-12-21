@@ -183,6 +183,40 @@ export component StopDialog inherits Modal {
     }
 }
 
+export component InfoDialog inherits Modal {
+    Text {
+        text: "Google Drive Sync";
+        font-size: Theme.font-heading;
+        font-weight: 600;
+        color: Theme.text;
+    }
+    VerticalLayout {
+        spacing: Theme.space-xs;
+        Text { text: "Nazwa: \{AppState.app-name}"; color: Theme.text; }
+        Text { text: "Wersja: \{AppState.app-version}"; color: Theme.text; }
+        Text { text: "Szablon usługi systemd: \{AppState.unit-version}"; color: Theme.text-muted; wrap: word-wrap; }
+        Text { text: "Licencja: MIT"; color: Theme.text-muted; }
+    }
+    if AppState.app-repo != "" : VerticalLayout {
+        spacing: Theme.space-xs;
+        Text { text: "Repozytorium:"; color: Theme.text-muted; font-size: Theme.font-small; }
+        Text { text: AppState.app-repo; color: Theme.accent; wrap: word-wrap; }
+    }
+    HorizontalLayout {
+        spacing: Theme.space-s;
+        alignment: end;
+        if AppState.app-repo != "" : Button {
+            text: "Otwórz repozytorium";
+            clicked => { AppState.open-url(AppState.app-repo); }
+        }
+        Button {
+            text: "Zamknij";
+            primary: true;
+            clicked => { AppState.info-visible = false; }
+        }
+    }
+}
+
 export component MessageDialog inherits Modal {
     Text {
         text: AppState.message-title;
