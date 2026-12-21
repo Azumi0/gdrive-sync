@@ -2,25 +2,41 @@
 //! makes, and whether a re-login reports that the mount kept running on the previous login.
 //! One test function: it changes PATH, HOME, XDG_CONFIG_HOME and RCLONE_CONFIG for the whole process.
 
-use gdrive_sync::actions;
+use gdrive_sync::actions::{self, AddOutcome};
+use gdrive_sync::conf;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 const FAKE_RCLONE: &str = r#"#!/bin/bash
+if [ "$1" = version ]; then
+  echo "rclone v1.69.3"
+  exit 0
+fi
+if [ "$1" = config ] && [ "$2" = delete ]; then
+  : > "$RCLONE_CONFIG"
+  exit 0
+fi
 printf 'Use web browser?\ny/n> '
 read -t 5 answer || exit 3
 case "$FAKE_MODE" in
-  ok) printf '[acc]\ntype = drive\ntoken = {"a":1}\n' > "$RCLONE_CONFIG" ;;
+  ok) printf '[acc]\ntype = drive\ngdrive_sync = true\ntoken = {"a":1}\n' > "$RCLONE_CONFIG" ;;
   *) echo "Failed to configure token: access_denied" >&2; exit 1 ;;
 esac
 "#;
 
-// Logs every call; `show` reports the unit in $FAKE_ACTIVE.
+// Logs every call; `show` reports the unit in $FAKE_ACTIVE, `show-environment` reports HOME,
+// and `disable`/`enable` fail when $FAKE_FAIL_CMD matches $2.
 const FAKE_SYSTEMCTL: &str = r#"#!/bin/bash
 echo "$*" >> "$FAKE_LOG"
+if [ "$2" = "$FAKE_FAIL_CMD" ]; then
+  echo "Unit file rclone-gdrive@acc.service does not exist." >&2
+  exit 1
+fi
 if [ "$2" = show ]; then
   printf 'Id=rclone-gdrive@acc.service\nActiveState=%s\nSubState=x\nNRestarts=0\n' "$FAKE_ACTIVE"
+elif [ "$2" = show-environment ]; then
+  printf 'HOME=%s\n' "$HOME"
 fi
 "#;
 
@@ -37,13 +53,15 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     install(d.path(), "systemctl", FAKE_SYSTEMCTL);
     let conf_file = d.path().join("rclone.conf");
     let log = d.path().join("systemctl.log");
+    let orig_path = std::env::var("PATH").unwrap();
     // SAFETY: this is the only test in this binary, so nothing else reads the environment concurrently.
     unsafe {
-        std::env::set_var("PATH", format!("{}:{}", d.path().display(), std::env::var("PATH").unwrap()));
+        std::env::set_var("PATH", format!("{}:{orig_path}", d.path().display()));
         std::env::set_var("HOME", d.path());
         std::env::set_var("XDG_CONFIG_HOME", d.path().join("config"));
         std::env::set_var("RCLONE_CONFIG", &conf_file);
         std::env::set_var("FAKE_LOG", &log);
+        std::env::set_var("FAKE_FAIL_CMD", "");
     }
     let run = |active: &str, login: &str, creds: Option<(String, String)>| {
         unsafe {
@@ -58,20 +76,20 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     // New account: started with enable --now, never reported as running on a previous login.
     std::fs::write(&conf_file, "").unwrap();
     let (r, calls) = run("inactive", "ok", Some(("id".into(), "secret".into())));
-    assert_eq!(r, Ok(false), "{calls}");
+    assert_eq!(r, Ok(AddOutcome::Ready), "{calls}");
     assert!(calls.contains("--user enable --now rclone-gdrive@acc.service"), "{calls}");
     assert!(calls.contains("daemon-reload"), "the template is installed first: {calls}");
     assert!(d.path().join("config/systemd/user/rclone-gdrive@.service").exists());
 
     // Re-login of a running mount: left alone, and the caller is told so (it shows the warning).
     let (r, calls) = run("active", "ok", None);
-    assert_eq!(r, Ok(true), "{calls}");
+    assert_eq!(r, Ok(AddOutcome::KeptRunning), "{calls}");
     assert!(!calls.contains("restart"), "a running mount must not be restarted: {calls}");
 
     // Re-login of a failed or stopped mount: restarted, so there is nothing to warn about.
     for state in ["failed", "inactive", "activating"] {
         let (r, calls) = run(state, "ok", None);
-        assert_eq!(r, Ok(false), "{state}: {calls}");
+        assert_eq!(r, Ok(AddOutcome::Ready), "{state}: {calls}");
         assert!(calls.contains("--user reset-failed rclone-gdrive@acc.service"), "{state}: {calls}");
         assert!(calls.contains("--user restart rclone-gdrive@acc.service"), "{state}: {calls}");
     }
@@ -80,4 +98,32 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     let (r, calls) = run("failed", "fail", None);
     assert!(r.unwrap_err().contains("access_denied"));
     assert_eq!(calls, "", "a failed login must not restart anything");
+
+    // New account where login succeeds but `enable --now` fails: reported as ServiceError (account is saved).
+    std::fs::write(&conf_file, "").unwrap();
+    unsafe { std::env::set_var("FAKE_FAIL_CMD", "enable") };
+    let (r, _) = run("inactive", "ok", Some(("id".into(), "secret".into())));
+    assert!(matches!(r, Ok(AddOutcome::ServiceError { created: true, .. })), "{r:?}");
+
+    // Removing a stopped imported account when the unit template is missing still succeeds (`README.md` workflow).
+    std::fs::remove_file(d.path().join("config/systemd/user/rclone-gdrive@.service")).unwrap();
+    unsafe {
+        std::env::set_var("FAKE_ACTIVE", "inactive");
+        std::env::set_var("FAKE_FAIL_CMD", "disable");
+    }
+    assert_eq!(actions::remove_account("acc"), Ok(()));
+    assert!(!conf::exists(&conf::read(), "acc"));
+
+    // Adding an account when `rclone` is missing from PATH fails cleanly without polluting rclone.conf.
+    let empty_bin = d.path().join("empty_bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    std::fs::write(&conf_file, "").unwrap();
+    unsafe {
+        std::env::set_var("PATH", &empty_bin);
+        std::env::set_var("FAKE_FAIL_CMD", "");
+    }
+    let r = actions::add_account("acc", Some(("id".into(), "secret".into())), |_| {}, &AtomicBool::new(false));
+    assert!(r.is_err(), "{r:?}");
+    assert!(!conf::exists(&conf::read(), "acc"), "missing rclone must not leave a half-made section behind");
+    unsafe { std::env::set_var("PATH", format!("{}:{orig_path}", d.path().display())) };
 }

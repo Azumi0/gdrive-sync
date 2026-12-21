@@ -1,9 +1,8 @@
-export enum Health { running, starting, stopped, failed }
+export enum Health { running, starting, stopping, stopped, failed }
 export enum TransferKind { uploading, queued, downloading }
 
 export struct AccountRow {
     name: string,
-    email: string,
     path: string,
     health: Health,
     detail: string,
@@ -25,6 +24,8 @@ export global AppState {
     in property <[TransferRow]> transfers;
     in property <string> summary-queued;
     in property <string> conf-error;
+    in property <bool> action-busy;
+    in-out property <string> copied-account;
 
     // add / reconnect dialog
     in property <bool> add-visible;

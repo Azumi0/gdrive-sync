@@ -128,20 +128,22 @@ component Stat inherits Card {
 
 component AccountItem inherits Rectangle {
     in property <AccountRow> item;
+    in property <bool> busy;
+    in property <bool> copied;
     callback reconnect();
     callback launch();
     callback halt();
     callback open-folder();
     callback remove();
     callback copy-diag();
-    property <bool> copied;
     property <color> tone: item.health == Health.running ? Theme.success
         : item.health == Health.failed ? Theme.error
-        : item.health == Health.starting ? Theme.warning
+        : item.health == Health.starting || item.health == Health.stopping ? Theme.warning
         : Theme.text-muted;
     property <string> label: item.health == Health.running ? "działa"
         : item.health == Health.failed ? "błąd"
         : item.health == Health.starting ? "uruchamianie…"
+        : item.health == Health.stopping ? "zatrzymywanie…"
         : "zatrzymane";
     height: rows.preferred-height;
     background: hover.has-hover ? Theme.surface-raised : transparent;
@@ -162,7 +164,7 @@ component AccountItem inherits Rectangle {
                 alignment: center;
                 Text { text: root.item.name; color: Theme.text; font-weight: 600; overflow: elide; }
                 Text {
-                    text: root.item.email != "" ? root.item.email : root.item.path;
+                    text: root.item.path;
                     color: Theme.text-muted;
                     font-size: Theme.font-small;
                     overflow: elide;
@@ -182,7 +184,7 @@ component AccountItem inherits Rectangle {
                 vertical-alignment: center;
             }
             HorizontalLayout {
-                width: 128px;
+                width: 136px;
                 alignment: start;
                 VerticalLayout {
                     alignment: center;
@@ -193,14 +195,18 @@ component AccountItem inherits Rectangle {
                 width: 152px;
                 spacing: 2px;
                 alignment: end;
-                if root.item.health != Health.stopped : IconButton {
+                if root.item.health != Health.stopped && root.item.health != Health.stopping : IconButton {
                     icon: @image-url("icons/stop.svg");
-                    tip: root.item.queued != 0 ? "Zatrzymaj usługę (zapytam o potwierdzenie: kolejka nie jest pusta lub nieznana)" : "Zatrzymaj usługę (nie wystartuje po zalogowaniu)";
+                    enabled: !root.busy;
+                    tip: root.busy ? "Trwa inna operacja na koncie…"
+                        : root.item.queued != 0 ? "Zatrzymaj usługę (zapytam o potwierdzenie: kolejka nie jest pusta lub nieznana)"
+                        : "Zatrzymaj usługę (nie wystartuje po zalogowaniu)";
                     clicked => { root.halt(); }
                 }
                 if root.item.health == Health.stopped || root.item.health == Health.failed : IconButton {
                     icon: @image-url("icons/play.svg");
-                    tip: "Uruchom usługę (i włącz start po zalogowaniu)";
+                    enabled: !root.busy;
+                    tip: root.busy ? "Trwa inna operacja na koncie…" : "Uruchom usługę (i włącz start po zalogowaniu)";
                     clicked => { root.launch(); }
                 }
                 IconButton {
@@ -216,7 +222,8 @@ component AccountItem inherits Rectangle {
                 }
                 IconButton {
                     icon: @image-url("icons/trash.svg");
-                    tip: "Usuń konto z rclone i zatrzymaj usługę (pliki na Dysku zostają)";
+                    enabled: !root.busy;
+                    tip: root.busy ? "Trwa inna operacja na koncie…" : "Usuń konto z rclone i zatrzymaj usługę (pliki na Dysku zostają)";
                     hover-color: Theme.error;
                     clicked => { root.remove(); }
                 }
@@ -239,18 +246,10 @@ component AccountItem inherits Rectangle {
                     text: root.copied ? "Skopiowano do schowka" : "Kopiuj prompt diagnostyczny";
                     icon: root.copied ? @image-url("icons/check.svg") : @image-url("icons/copy.svg");
                     done: root.copied;
-                    clicked => {
-                        root.copy-diag();
-                        root.copied = true;
-                    }
+                    clicked => { root.copy-diag(); }
                 }
             }
         }
-    }
-    Timer {
-        interval: 2500ms;
-        running: root.copied;
-        triggered => { root.copied = false; }
     }
     Rectangle {
         y: parent.height - 1px;
@@ -369,7 +368,13 @@ export component AppWindow inherits Window {
             HorizontalLayout {
                 spacing: Theme.space-l;
                 Stat { label: "Konta"; value: "\{AppState.accounts.length}"; }
-                Stat { label: "Pliki w kolejce"; value: AppState.summary-queued; tone: AppState.summary-queued == "0" ? Theme.text : Theme.accent; }
+                Stat {
+                    label: "Pliki w kolejce";
+                    value: AppState.summary-queued;
+                    tone: AppState.summary-queued == "0" ? Theme.text
+                        : AppState.summary-queued == "?" ? Theme.warning
+                        : Theme.accent;
+                }
             }
 
             Card {
@@ -383,7 +388,7 @@ export component AppWindow inherits Window {
                             spacing: Theme.space-m;
                             Text { horizontal-stretch: 3; preferred-width: 0px; min-width: 0px; text: "Konto"; color: Theme.text-faint; font-size: Theme.font-small; font-weight: 600; vertical-alignment: center; }
                             Text { horizontal-stretch: 2; preferred-width: 0px; min-width: 0px; text: "Wysyłanie"; color: Theme.text-faint; font-size: Theme.font-small; font-weight: 600; vertical-alignment: center; }
-                            Text { width: 128px; text: "Stan"; color: Theme.text-faint; font-size: Theme.font-small; font-weight: 600; vertical-alignment: center; }
+                            Text { width: 136px; text: "Stan"; color: Theme.text-faint; font-size: Theme.font-small; font-weight: 600; vertical-alignment: center; }
                             Rectangle { width: 152px; }
                         }
                     }
@@ -406,6 +411,8 @@ export component AppWindow inherits Window {
                         vertical-stretch: 1;
                         for acc in AppState.accounts : AccountItem {
                             item: acc;
+                            busy: AppState.action-busy;
+                            copied: AppState.copied-account == acc.name;
                             reconnect => { AppState.reconnect(acc.name); }
                             launch => { AppState.start(acc.name); }
                             halt => { AppState.stop(acc.name); }
@@ -435,7 +442,16 @@ export component AppWindow inherits Window {
                     }
                     if AppState.transfers.length == 0 : Rectangle {
                         vertical-stretch: 1;
-                        Text { text: "Nic nie jest teraz przesyłane — wszystko zsynchronizowane"; color: Theme.text-faint; }
+                        Text {
+                            text: AppState.conf-error != "" ? "Nie można odczytać konfiguracji rclone"
+                                : AppState.accounts.length == 0 ? "Brak skonfigurowanych kont"
+                                : AppState.summary-queued == "0" ? "Nic nie jest teraz przesyłane — wszystko zsynchronizowane"
+                                : AppState.summary-queued == "?" ? "Brak aktywnych transferów — dla części kont nie udało się sprawdzić kolejki"
+                                : "Brak aktywnych transferów — w pamięci podręcznej czekają niewysłane pliki";
+                            color: AppState.conf-error != "" || AppState.accounts.length == 0 || AppState.summary-queued == "0"
+                                ? Theme.text-faint
+                                : Theme.warning;
+                        }
                     }
                     if AppState.transfers.length > 0 : ListView {
                         vertical-stretch: 1;
@@ -451,6 +467,12 @@ export component AppWindow inherits Window {
     public function copy-clip() {
         clip.select-all();
         clip.copy();
+    }
+
+    Timer {
+        interval: 2500ms;
+        running: AppState.copied-account != "";
+        triggered => { AppState.copied-account = ""; }
     }
 
     if AppState.add-visible : AddDialog { }

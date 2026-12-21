@@ -3,13 +3,46 @@
 
 use crate::rc::{self, Kind};
 use crate::{conf, login, systemd};
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 
+/// Outcome of `add_account` once OAuth login has succeeded.
+#[derive(Debug, PartialEq)]
+pub enum AddOutcome {
+    /// Account added and started, or re-logged in and restarted.
+    Ready,
+    /// Re-logged in while the mount was running; mount keeps the previous login until restarted/refreshed.
+    KeptRunning,
+    /// Login succeeded (config saved), but starting/restarting the systemd service failed.
+    ServiceError { created: bool, error: String },
+}
+
+fn check_rclone_available() -> Result<(), String> {
+    let out = Command::new("rclone")
+        .arg("version")
+        .output()
+        .map_err(|e| format!("nie można uruchomić rclone: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("rclone zwrócił błąd: {}", out.status)
+        } else {
+            format!("rclone zwrócił błąd: {err}")
+        });
+    }
+    Ok(())
+}
+
 /// Add a new account (`creds` = Some) or log an existing one in again (None).
-/// Ok(true): a re-login whose mount was running and still uses the previous login.
-pub fn add_account(name: &str, creds: Option<(String, String)>, on_url: impl Fn(String) + Send + 'static, cancel: &AtomicBool) -> Result<bool, String> {
+pub fn add_account(
+    name: &str,
+    creds: Option<(String, String)>,
+    on_url: impl Fn(String) + Send + 'static,
+    cancel: &AtomicBool,
+) -> Result<AddOutcome, String> {
     if !conf::valid_name(name) {
         return Err("nieprawidłowa nazwa konta".into());
     }
@@ -22,20 +55,38 @@ pub fn add_account(name: &str, creds: Option<(String, String)>, on_url: impl Fn(
         if conf::exists(&conf::read_checked()?, name) {
             return Err("konto o takiej nazwie już istnieje w rclone".into());
         }
+        // Check rclone before mutating systemd or rclone.conf so a missing binary never leaves a broken section behind.
+        check_rclone_available()?;
         systemd::install_template()?;
         conf::append_section(&conf::new_section(name, &id, &secret)).map_err(|e| format!("nie można zapisać rclone.conf: {e}"))?;
     }
-    if let Err(e) = login::authorize(name, on_url, cancel) {
+    if let Err(mut e) = login::authorize(name, on_url, cancel) {
         if created {
             // Roll back the half-made account so the name can be used again.
-            let _ = Command::new("rclone").args(["config", "delete", name]).output();
+            match Command::new("rclone").args(["config", "delete", name]).output() {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    e.push_str(&format!(" (uwaga: nie udało się wycofać wpisu [{name}] z rclone.conf: {detail})"));
+                }
+                Err(del_err) => {
+                    e.push_str(&format!(" (uwaga: nie udało się wycofać wpisu [{name}] z rclone.conf: {del_err})"));
+                }
+            }
         }
         return Err(e);
     }
     if created {
-        systemd::enable_now(name).map(|_| false).map_err(|e| format!("konto dodane, ale usługa nie wystartowała: {e}"))
+        match systemd::enable_now(name) {
+            Ok(()) => Ok(AddOutcome::Ready),
+            Err(error) => Ok(AddOutcome::ServiceError { created: true, error }),
+        }
     } else {
-        systemd::restart_unless_running(name).map(|restarted| !restarted)
+        match systemd::restart_unless_running(name) {
+            Ok(true) => Ok(AddOutcome::Ready),
+            Ok(false) => Ok(AddOutcome::KeptRunning),
+            Err(error) => Ok(AddOutcome::ServiceError { created: false, error }),
+        }
     }
 }
 
@@ -43,6 +94,9 @@ pub fn add_account(name: &str, creds: Option<(String, String)>, on_url: impl Fn(
 #[derive(Debug, PartialEq)]
 pub enum Pending {
     Files(usize),
+    /// Unsent files found in another cache directory (e.g. an old `<name>{hash}` dir or alternate `$XDG_CACHE_HOME`)
+    /// that the currently running mount will not upload on its own.
+    Stale(usize),
     Unknown(String),
 }
 
@@ -79,27 +133,46 @@ fn cache_root_from(get: impl Fn(&str) -> Option<String>) -> Result<PathBuf, Stri
 
 /// Every place the account's cache may be: as this process sees it and as the mount service sees it (the systemd
 /// user manager's environment, which can differ, e.g. XDG_CACHE_HOME set only in a shell profile).
+/// Fails closed if the systemd manager's environment cannot be read.
 fn cache_roots() -> Result<Vec<PathBuf>, String> {
     let mut roots = vec![cache_root_from(|k| std::env::var(k).ok())?];
-    if let Some(env) = systemd::manager_env() {
-        let r = cache_root_from(|k| env.get(k).cloned().or_else(|| if k == "HOME" { std::env::var(k).ok() } else { None }))?;
-        if !roots.contains(&r) {
-            roots.push(r);
-        }
+    let env = systemd::manager_env().map_err(|e| format!("nie można odczytać środowiska systemd: {e}"))?;
+    let r = cache_root_from(|k| env.get(k).cloned().or_else(|| if k == "HOME" { std::env::var(k).ok() } else { None }))?;
+    if !roots.contains(&r) {
+        roots.push(r);
     }
     Ok(roots)
+}
+
+/// Best-effort cache roots for post-delete cleanup, where we still want to wipe the process's cache even if systemd failed.
+fn best_effort_cache_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(r) = cache_root_from(|k| std::env::var(k).ok()) {
+        roots.push(r);
+    }
+    if let Ok(env) = systemd::manager_env() {
+        if let Ok(r) = cache_root_from(|k| env.get(k).cloned().or_else(|| if k == "HOME" { std::env::var(k).ok() } else { None })) {
+            if !roots.contains(&r) {
+                roots.push(r);
+            }
+        }
+    }
+    roots
 }
 
 /// The account's directories under `root/sub`. rclone names them `<name>` or, when backend flags are given on the
 /// command line (the template's `--drive-*`), `<name>{hash}`; the hash changes with those flags, so all are taken.
 /// `{` is not allowed in account names, so another account never matches.
+/// Fails closed on symlinks (neither `root/sub` nor any matching entry may be a symlink).
 fn account_dirs(root: &Path, sub: &str, name: &str) -> Result<Vec<PathBuf>, String> {
     let dir = root.join(sub);
-    let rd = match std::fs::read_dir(&dir) {
-        Ok(rd) => rd,
+    match dir.symlink_metadata() {
+        Ok(m) if m.file_type().is_symlink() => return Err(format!("nieoczekiwane dowiązanie symboliczne: {}", dir.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("{}: {e}", dir.display())),
-    };
+        Ok(_) => {}
+    }
+    let rd = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut out = Vec::new();
     for entry in rd {
         let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -107,14 +180,23 @@ fn account_dirs(root: &Path, sub: &str, name: &str) -> Result<Vec<PathBuf>, Stri
         let f = file.to_string_lossy();
         let ours = f == name || f.strip_prefix(name).is_some_and(|r| r.starts_with('{') && r.ends_with('}'));
         if ours {
-            out.push(entry.path());
+            let path = entry.path();
+            let ft = entry.file_type().map_err(|e| format!("{}: {e}", path.display()))?;
+            if ft.is_symlink() {
+                return Err(format!("nieoczekiwane dowiązanie symboliczne: {}", path.display()));
+            }
+            out.push(path);
         }
     }
     Ok(out)
 }
 
-/// Whether `dir` holds anything but (empty) directories. Fails closed: unreadable means "yes" via the error.
+/// Whether `dir` holds anything but (empty) directories. Fails closed: symlinks or unreadable entries are errors or "yes".
 fn has_files(dir: &Path) -> Result<bool, String> {
+    let meta = dir.symlink_metadata().map_err(|e| format!("{}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("nieoczekiwane dowiązanie symboliczne: {}", dir.display()));
+    }
     let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for entry in rd {
         let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -129,11 +211,13 @@ fn has_files(dir: &Path) -> Result<bool, String> {
 /// Walks `meta_dir` without following symlinks and returns `(dirty_count, total_metadata_files)`.
 /// Fails closed: a symlink, unreadable directory/file, or malformed JSON is an error.
 fn dirty_and_total(meta_dir: &Path) -> Result<(usize, usize), String> {
-    let rd = match std::fs::read_dir(meta_dir) {
-        Ok(rd) => rd,
+    match meta_dir.symlink_metadata() {
+        Ok(m) if m.file_type().is_symlink() => return Err(format!("nieoczekiwane dowiązanie symboliczne: {}", meta_dir.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
         Err(e) => return Err(format!("{}: {e}", meta_dir.display())),
-    };
+        Ok(_) => {}
+    }
+    let rd = std::fs::read_dir(meta_dir).map_err(|e| format!("{}: {e}", meta_dir.display()))?;
     let (mut dirty, mut total) = (0, 0);
     for entry in rd {
         let entry = entry.map_err(|e| format!("{}: {e}", meta_dir.display()))?;
@@ -162,17 +246,44 @@ pub fn dirty_files(meta_dir: &Path) -> Result<usize, String> {
     dirty_and_total(meta_dir).map(|(d, _)| d)
 }
 
-/// The answer for an account whose service is not answering over rc, read from rclone's cache under `root`.
-pub fn pending_in_cache(root: &Path, name: &str) -> Pending {
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Scans an account's cache under `root`, optionally skipping the active mount's own `(vfs, vfsMeta)` directories.
+pub fn pending_in_cache_excluding(
+    root: &Path,
+    name: &str,
+    exclude_vfs: Option<&Path>,
+    exclude_meta: Option<&Path>,
+) -> Pending {
     let scan = || -> Result<Pending, String> {
         let mut dirty = 0;
+        // Record metadata file counts per directory name in one pass so we never re-parse vfsMeta in the vfs loop.
+        let mut meta_totals: HashMap<OsString, usize> = HashMap::new();
         for d in account_dirs(root, "vfsMeta", name)? {
-            dirty += dirty_and_total(&d)?.0;
+            if exclude_meta.is_some_and(|ex| same_dir(&d, ex)) {
+                continue;
+            }
+            let (d_dirty, d_total) = dirty_and_total(&d)?;
+            dirty += d_dirty;
+            if let Some(fname) = d.file_name() {
+                meta_totals.insert(fname.to_os_string(), d_total);
+            }
         }
         // Data and metadata are paired per directory: metadata under `acc{old}` says nothing about data in `acc{new}`.
         for d in account_dirs(root, "vfs", name)? {
-            let meta = root.join("vfsMeta").join(d.file_name().unwrap_or_default());
-            if has_files(&d)? && dirty_and_total(&meta)?.1 == 0 {
+            if exclude_vfs.is_some_and(|ex| same_dir(&d, ex)) {
+                continue;
+            }
+            let total = d.file_name().and_then(|f| meta_totals.get(f)).copied().unwrap_or(0);
+            if has_files(&d)? && total == 0 {
                 return Ok(Pending::Unknown(format!("cache {} ma pliki, ale brak metadanych", d.display())));
             }
         }
@@ -181,15 +292,29 @@ pub fn pending_in_cache(root: &Path, name: &str) -> Pending {
     scan().unwrap_or_else(Pending::Unknown)
 }
 
+/// The answer for an account whose service is not answering over rc, read from rclone's cache under `root`.
+pub fn pending_in_cache(root: &Path, name: &str) -> Pending {
+    pending_in_cache_excluding(root, name, None, None)
+}
+
 /// The cache answer over every root the account's cache may be in; unknown anywhere is unknown overall.
 pub fn pending_in_default_cache(name: &str) -> Pending {
+    pending_in_other_cache_dirs(name, None)
+}
+
+/// Scans every cache root for `name`, optionally excluding the running mount's active `(vfs, vfsMeta)` directories.
+pub fn pending_in_other_cache_dirs(name: &str, active_dirs: Option<&(PathBuf, PathBuf)>) -> Pending {
     let roots = match cache_roots() {
         Ok(r) => r,
         Err(e) => return Pending::Unknown(e),
     };
+    let (ex_vfs, ex_meta) = match active_dirs {
+        Some((v, m)) => (Some(v.as_path()), Some(m.as_path())),
+        None => (None, None),
+    };
     let mut total = 0;
     for root in roots {
-        match pending_in_cache(&root, name) {
+        match pending_in_cache_excluding(&root, name, ex_vfs, ex_meta) {
             Pending::Files(n) => total += n,
             unknown => return unknown,
         }
@@ -199,18 +324,32 @@ pub fn pending_in_default_cache(name: &str) -> Pending {
 
 /// One place that answers "is anything unsent?", for Remove and Stop.
 pub fn pending_uploads(name: &str) -> Pending {
-    let active = match systemd::states(&[name.to_string()]) {
-        Ok(m) => m.get(name).is_some_and(|i| i.active == "active"),
+    let state = match systemd::states(&[name.to_string()]) {
+        Ok(m) => m.get(name).map(|i| i.active.clone()).unwrap_or_default(),
         Err(e) => return Pending::Unknown(e),
     };
-    if active {
-        match rc::fetch_transfers(name) {
-            Ok(t) => Pending::Files(t.iter().filter(|t| t.kind != Kind::Downloading).count()),
-            Err(e) => Pending::Unknown(e.to_string()),
+    match state.as_str() {
+        "active" => {
+            let live = match rc::fetch_transfers(name) {
+                Ok(t) => t.iter().filter(|t| t.kind != Kind::Downloading).count(),
+                Err(e) => return Pending::Unknown(e.to_string()),
+            };
+            let active_dirs = match rc::fetch_cache_dirs(name) {
+                Ok(d) => d,
+                Err(e) => return Pending::Unknown(e.to_string()),
+            };
+            match pending_in_other_cache_dirs(name, active_dirs.as_ref()) {
+                Pending::Files(0) => Pending::Files(live),
+                Pending::Files(stale) => Pending::Stale(live + stale),
+                Pending::Stale(stale) => Pending::Stale(live + stale),
+                Pending::Unknown(e) => Pending::Unknown(e),
+            }
         }
-    } else {
-        // Stopped, failed or restarting: nothing answers over rc, but the cache still holds unsent files.
-        pending_in_default_cache(name)
+        "deactivating" => Pending::Unknown("usługa jest w trakcie zatrzymywania".into()),
+        _ => {
+            // Stopped, failed or restarting: nothing answers over rc, but the cache still holds unsent files.
+            pending_in_default_cache(name)
+        }
     }
 }
 
@@ -220,6 +359,10 @@ fn may_remove(p: Pending) -> Result<(), String> {
         Pending::Files(0) => Ok(()),
         Pending::Files(n) => Err(format!(
             "{}. Uruchom usługę i poczekaj na zakończenie wysyłania (jeśli konto jest w błędzie, najpierw „Zaloguj ponownie”: bez ważnego logowania nic się nie wyśle).",
+            polish_waiting(n)
+        )),
+        Pending::Stale(n) => Err(format!(
+            "{} w innym katalogu cache rclone (np. sprzed zmiany flag mountu lub w innym $XDG_CACHE_HOME). Bieżąca usługa nie wyśle ich sama — sprawdź pamięć podręczną rclone przed usunięciem konta.",
             polish_waiting(n)
         )),
         Pending::Unknown(e) => Err(format!("Nie mogę sprawdzić kolejki wysyłania ({e}); konto nie zostało usunięte.")),
@@ -263,10 +406,14 @@ impl RemoveSteps for System {
         Ok(())
     }
     fn clean_up(&mut self, name: &str) {
-        let _ = std::fs::remove_dir(systemd::mount_dir(name)); // only succeeds when empty
+        let mount = systemd::mount_dir(name);
+        // If a file manager/terminal kept the mountpoint busy on stop, ExecStop's `fusermount3 -u` failed and left a
+        // dead FUSE mount; lazily detach it before trying to remove the empty mount directory.
+        let _ = Command::new("fusermount3").args(["-uz"]).arg(&mount).output();
+        let _ = std::fs::remove_dir(&mount); // only succeeds when empty
         let _ = std::fs::remove_file(rc::socket_path(name));
         // The account's cache (up to the 10G limit) is useless without the account; nothing in it is unsent (checked before).
-        for root in cache_roots().unwrap_or_default() {
+        for root in best_effort_cache_roots() {
             for sub in ["vfs", "vfsMeta"] {
                 for d in account_dirs(&root, sub, name).unwrap_or_default() {
                     let _ = std::fs::remove_dir_all(d);
@@ -327,6 +474,13 @@ mod tests {
         std::fs::create_dir_all(&meta).unwrap();
         std::os::unix::fs::symlink(&meta, meta.join("loop")).unwrap();
         assert!(matches!(pending_in_cache(s.path(), "acc"), Pending::Unknown(_)));
+        // top-level symlink at vfsMeta/acc or vfs/acc: also fail closed without following
+        let top = tempfile::tempdir().unwrap();
+        let target = top.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(top.path().join("vfsMeta")).unwrap();
+        std::os::unix::fs::symlink(&target, top.path().join("vfsMeta/acc")).unwrap();
+        assert!(matches!(pending_in_cache(top.path(), "acc"), Pending::Unknown(_)));
         // empty leftover directories without metadata: nothing to lose
         let l = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(l.path().join("vfs/acc/sub/dir")).unwrap();
@@ -352,6 +506,10 @@ mod tests {
         write(e.path(), "vfs/acc{new}/doc.txt", "data");
         write(e.path(), "vfsMeta/acc{old}/x.txt", "{\"Dirty\": false}");
         assert!(matches!(pending_in_cache(e.path(), "acc"), Pending::Unknown(_)));
+        // excluding the active cache dir still surfaces dirty files left in an older hash dir
+        let active_vfs = d.path().join("vfs/acc{abcde}");
+        let active_meta = d.path().join("vfsMeta/acc{abcde}");
+        assert_eq!(pending_in_cache_excluding(d.path(), "acc", Some(&active_vfs), Some(&active_meta)), Pending::Files(1));
     }
 
     #[test]
@@ -371,6 +529,7 @@ mod tests {
     fn remove_is_allowed_only_when_nothing_is_unsent() {
         assert!(may_remove(Pending::Files(0)).is_ok());
         assert!(may_remove(Pending::Files(2)).is_err());
+        assert!(may_remove(Pending::Stale(1)).is_err());
         assert!(may_remove(Pending::Unknown("x".into())).is_err());
     }
 

@@ -2,26 +2,39 @@ import { Button, LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { AppState } from "state.slint";
 
-// Full-window dimmed backdrop that swallows clicks, with a centered card.
+// Full-window dimmed backdrop that swallows clicks and captures Escape, with a centered card.
 component Modal inherits Rectangle {
     in property <length> card-width: 480px;
+    callback escape();
     background: Theme.scrim;
     TouchArea { }
-    card := Rectangle {
-        width: min(root.card-width, root.width - 2 * Theme.space-xl);
-        height: min(content.preferred-height, root.height - 2 * Theme.space-xl);
-        background: Theme.surface-raised;
-        border-radius: Theme.radius-m;
-        border-width: 1px;
-        border-color: Theme.border;
-        drop-shadow-blur: 24px;
-        drop-shadow-color: #00000080;
-        content := VerticalLayout {
-            padding: Theme.space-xl;
-            spacing: Theme.space-l;
-            @children
+    scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.escape();
+                return accept;
+            }
+            reject
+        }
+        card := Rectangle {
+            width: min(root.card-width, root.width - 2 * Theme.space-xl);
+            height: min(content.preferred-height, root.height - 2 * Theme.space-xl);
+            background: Theme.surface-raised;
+            border-radius: Theme.radius-m;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000080;
+            content := VerticalLayout {
+                padding: Theme.space-xl;
+                spacing: Theme.space-l;
+                @children
+            }
         }
     }
+    init => { scope.focus(); }
 }
 
 component Field inherits VerticalLayout {
@@ -42,6 +55,7 @@ component Field inherits VerticalLayout {
 
 export component AddDialog inherits Modal {
     card-width: 520px;
+    escape => { AppState.add-cancel(); }
     Text {
         text: AppState.add-title;
         font-size: Theme.font-heading;
@@ -124,6 +138,7 @@ export component AddDialog inherits Modal {
 }
 
 export component RemoveDialog inherits Modal {
+    escape => { AppState.remove-cancel(); }
     Text {
         text: "Usunąć konto „\{AppState.remove-name}”?";
         font-size: Theme.font-heading;
@@ -157,6 +172,7 @@ export component RemoveDialog inherits Modal {
 }
 
 export component StopDialog inherits Modal {
+    escape => { AppState.stop-cancel(); }
     Text {
         text: "Zatrzymać konto „\{AppState.stop-name}”?";
         font-size: Theme.font-heading;
@@ -184,6 +200,7 @@ export component StopDialog inherits Modal {
 }
 
 export component InfoDialog inherits Modal {
+    escape => { AppState.info-visible = false; }
     Text {
         text: "Google Drive Sync";
         font-size: Theme.font-heading;
@@ -218,6 +235,7 @@ export component InfoDialog inherits Modal {
 }
 
 export component MessageDialog inherits Modal {
+    escape => { AppState.message-close(); }
     Text {
         text: AppState.message-title;
         font-size: Theme.font-heading;

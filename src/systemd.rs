@@ -6,6 +6,11 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMPLATE_LOCK: Mutex<()> = Mutex::new(());
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const UNIT_TEMPLATE: &str = include_str!("../rclone-gdrive@.service");
 
@@ -38,7 +43,7 @@ const VERSION_KEY: &str = "X-GdriveSync-Version=";
 
 /// The version a unit file was written for (`X-GdriveSync-Version=` in [Unit]); None for files without one.
 pub fn template_version(text: &str) -> Option<&str> {
-    text.lines().find_map(|l| l.strip_prefix(VERSION_KEY)).map(str::trim)
+    text.lines().find_map(|l| l.strip_prefix(VERSION_KEY)).map(str::trim).filter(|v| !v.is_empty())
 }
 
 pub fn template_dir() -> PathBuf {
@@ -54,6 +59,7 @@ pub enum TemplateStatus {
     Missing,
     Symlink(Option<String>),
     Installed(Option<String>),
+    Error(String),
 }
 
 pub fn installed_status_in(dir: &Path) -> TemplateStatus {
@@ -68,7 +74,7 @@ pub fn installed_status_in(dir: &Path) -> TemplateStatus {
             let ver = std::fs::read_to_string(&path).ok().and_then(|t| template_version(&t).map(str::to_string));
             TemplateStatus::Installed(ver)
         }
-        Err(_) => TemplateStatus::Installed(None),
+        Err(e) => TemplateStatus::Error(e.to_string()),
     }
 }
 
@@ -84,54 +90,86 @@ pub enum InstallAction {
     Upgraded(PathBuf),
 }
 
-/// `.bak`, or `.bak.1`, `.bak.2`, ... when earlier backups exist: a backup (maybe hand-tuned) is never overwritten.
-fn free_backup_path(dir: &Path) -> PathBuf {
-    let base = dir.join("rclone-gdrive@.service.bak");
-    let mut p = base.clone();
-    let mut n = 0;
-    while p.symlink_metadata().is_ok() {
-        n += 1;
-        p = PathBuf::from(format!("{}.{n}", base.display()));
+/// Copies `src` to a fresh `.bak`, `.bak.1`, `.bak.2`, ... using `create_new` so an existing backup
+/// (maybe hand-tuned) is never overwritten, and `src` remains intact until atomically replaced.
+fn write_backup(dir: &Path, src: &[u8]) -> io::Result<PathBuf> {
+    use std::io::Write;
+    let mut n = 0u64;
+    loop {
+        let name = if n == 0 { "rclone-gdrive@.service.bak".to_string() } else { format!("rclone-gdrive@.service.bak.{n}") };
+        let bak = dir.join(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&bak) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(src) {
+                    let _ = std::fs::remove_file(&bak);
+                    return Err(e);
+                }
+                return Ok(bak);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
     }
-    p
 }
 
 /// Installs the template when it is missing, or replaces it when it was written for another app version
 /// (the old copy, possibly tuned by hand, is kept as `.bak`). A copy with the current version is left alone, so
 /// hand edits survive until the next upgrade. A symlink is the user's own arrangement and is never touched.
-/// The new file is written next to it first and renamed into place, so a failed write never leaves half a unit.
+/// The backup is written and the new file is staged beside the target before an atomic rename, so there is
+/// never a window where `rclone-gdrive@.service` is missing.
 pub fn install_template_in(dir: &Path) -> io::Result<InstallAction> {
     let path = dir.join("rclone-gdrive@.service");
-    let old = match path.symlink_metadata() {
+    let old_bytes = match path.symlink_metadata() {
         Ok(m) if m.file_type().is_symlink() => return Ok(InstallAction::Unchanged),
         Ok(_) => {
-            let have = std::fs::read_to_string(&path)?;
+            let bytes = std::fs::read(&path)?;
+            let have = String::from_utf8_lossy(&bytes);
             if template_version(&have) == template_version(UNIT_TEMPLATE) {
                 return Ok(InstallAction::Unchanged);
             }
-            true
+            Some(bytes)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             std::fs::create_dir_all(dir)?;
-            false
+            None
         }
         Err(e) => return Err(e),
     };
-    let tmp = dir.join(".rclone-gdrive@.service.tmp"); // no .service suffix: systemd ignores it
-    std::fs::write(&tmp, UNIT_TEMPLATE)?;
-    let action = if old {
-        let bak = free_backup_path(dir);
-        std::fs::rename(&path, &bak)?;
-        InstallAction::Upgraded(bak)
-    } else {
-        InstallAction::Created
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".rclone-gdrive@.service.tmp.{}.{seq}", std::process::id())); // no .service suffix: systemd ignores it
+    if let Err(e) = std::fs::write(&tmp, UNIT_TEMPLATE) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let bak = match old_bytes {
+        Some(bytes) => match write_backup(dir, &bytes) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        },
+        None => None,
     };
-    std::fs::rename(&tmp, &path)?;
-    Ok(action)
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        if let Some(b) = bak {
+            let _ = std::fs::remove_file(b);
+        }
+        return Err(e);
+    }
+    Ok(match bak {
+        Some(b) => InstallAction::Upgraded(b),
+        None => InstallAction::Created,
+    })
 }
 
 pub fn install_template() -> Result<(), String> {
+    let _lock = TEMPLATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = template_dir();
+    if !dir.is_absolute() {
+        return Err("brak zmiennej HOME: nie można ustalić katalogu usług systemd".into());
+    }
     let action = install_template_in(&dir).map_err(|e| format!("nie można zainstalować usługi systemd: {e}"))?;
     if action != InstallAction::Unchanged {
         if let Err(e) = systemctl(&["daemon-reload"]) {
@@ -234,21 +272,45 @@ pub fn parse_env(out: &str) -> HashMap<String, String> {
     out.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
-/// The systemd user manager's environment, which the mount services inherit; None if it cannot be read.
-pub fn manager_env() -> Option<HashMap<String, String>> {
-    systemctl(&["show-environment"]).ok().map(|o| parse_env(&o))
+/// The systemd user manager's environment, which the mount services inherit.
+pub fn manager_env() -> Result<HashMap<String, String>, String> {
+    systemctl(&["show-environment"]).map(|o| parse_env(&o))
 }
 
 pub fn disable_now(account: &str) -> Result<(), String> {
     require_valid_name(account)?;
-    systemctl(&["disable", "--now", &unit(account)]).map(|_| ())
+    match systemctl(&["disable", "--now", &unit(account)]) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            // An account imported via `rclone config update ... gdrive_sync true` may have no unit template
+            // installed yet; if the template is missing and the unit is not running, nothing needs stopping.
+            let not_running = states(&[account.to_string()]).is_ok_and(|m| {
+                !m.get(account)
+                    .is_some_and(|i| matches!(i.active.as_str(), "active" | "activating" | "deactivating" | "reloading"))
+            });
+            if installed_status() == TemplateStatus::Missing && not_running {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
-/// systemd's own bookkeeping lines say nothing about why rclone failed.
+/// systemd's own bookkeeping lines and benign `ExecStartPre` unmount noise say nothing about why rclone failed.
 fn is_systemd_noise(line: &str) -> bool {
-    ["rclone-gdrive@", "Started ", "Starting ", "Stopping ", "Stopped ", "Failed to start "]
-        .iter()
-        .any(|p| line.starts_with(p))
+    [
+        "rclone-gdrive@",
+        "Started ",
+        "Starting ",
+        "Stopping ",
+        "Stopped ",
+        "Failed to start ",
+        "fusermount3:",
+        "/usr/bin/fusermount3:",
+    ]
+    .iter()
+    .any(|p| line.starts_with(p))
 }
 
 fn journal(account: &str, n: &str) -> Vec<String> {
@@ -298,6 +360,8 @@ mod tests {
     fn systemd_noise_is_not_taken_for_the_error() {
         assert!(is_systemd_noise("rclone-gdrive@x.service: Failed with result 'exit-code'."));
         assert!(is_systemd_noise("Started rclone-gdrive@x.service - rclone mount"));
+        assert!(is_systemd_noise("/usr/bin/fusermount3: entry for /home/u/GoogleDrive/x not found in /etc/mtab"));
+        assert!(is_systemd_noise("fusermount3: entry for /home/u/GoogleDrive/x not found in /etc/mtab"));
         assert!(!is_systemd_noise("Failed to create file system: invalid_grant"));
     }
 
@@ -305,6 +369,7 @@ mod tests {
     fn template_version_is_the_app_version() {
         assert_eq!(template_version(UNIT_TEMPLATE), Some(APP_VERSION), "bump X-GdriveSync-Version in rclone-gdrive@.service together with Cargo.toml");
         assert_eq!(template_version("[Unit]\nDescription=x\n"), None);
+        assert_eq!(template_version("[Unit]\nX-GdriveSync-Version=   \n"), None);
     }
 
     #[test]
@@ -327,7 +392,12 @@ mod tests {
         assert_eq!(install_template_in(&dir).unwrap(), InstallAction::Upgraded(bak.clone()));
         assert_eq!(std::fs::read_to_string(&f).unwrap(), UNIT_TEMPLATE);
         assert!(std::fs::read_to_string(&bak).unwrap().contains("# old"));
-        assert!(!dir.join(".rclone-gdrive@.service.tmp").exists());
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".rclone-gdrive@.service.tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "temp file leaked: {leftover_tmps:?}");
         // a second upgrade keeps the first backup
         std::fs::write(&f, "no version line\n").unwrap();
         assert_eq!(installed_status_in(&dir), TemplateStatus::Installed(None));

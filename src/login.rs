@@ -53,22 +53,21 @@ pub fn authorize(name: &str, on_url: impl Fn(String) + Send + 'static, cancel: &
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("nie można uruchomić rclone: {e}"))?;
-    let stdin = Arc::new(Mutex::new(child.stdin.take()));
+    let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
 
-    let answer = stdin.clone();
     thread::spawn(move || {
         let (mut seen, mut buf, mut answered) = (String::new(), [0u8; 512], 0);
         while let Ok(n) = stdout.read(&mut buf) {
             if n == 0 {
                 break;
             }
-            seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+            append_tail(&mut seen, &String::from_utf8_lossy(&buf[..n]));
             if is_prompt(&seen) && answered < 20 {
                 answered += 1;
                 seen.clear();
-                if let Some(w) = answer.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                if let Some(w) = stdin.as_mut() {
                     let _ = w.write_all(b"\n");
                 }
             }

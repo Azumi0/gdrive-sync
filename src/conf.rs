@@ -10,6 +10,15 @@ pub fn conf_path() -> PathBuf {
     conf_path_from(var("RCLONE_CONFIG"), var("XDG_CONFIG_HOME"), &var("HOME").unwrap_or_default())
 }
 
+fn conf_path_checked() -> Result<PathBuf, String> {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let (rc, xdg, home) = (var("RCLONE_CONFIG"), var("XDG_CONFIG_HOME"), var("HOME"));
+    if rc.is_none() && xdg.is_none() && home.is_none() {
+        return Err("brak zmiennej HOME: nie można ustalić położenia rclone.conf".into());
+    }
+    Ok(conf_path_from(rc, xdg, &home.unwrap_or_default()))
+}
+
 /// rclone's own lookup: $RCLONE_CONFIG, else the XDG file, else a legacy `~/.rclone.conf` if only that exists
 /// (writing a new XDG file next to it would hide the user's other remotes from rclone).
 fn conf_path_from(rclone_config: Option<PathBuf>, xdg_config: Option<PathBuf>, home: &Path) -> PathBuf {
@@ -36,7 +45,7 @@ pub fn is_encrypted(text: &str) -> bool {
 }
 
 pub fn read_checked() -> Result<String, String> {
-    let path = conf_path();
+    let path = conf_path_checked()?;
     let text = read_raw(&path).map_err(|e| format!("nie można odczytać {}: {e}", path.display()))?;
     if is_encrypted(&text) {
         return Err("zaszyfrowany plik rclone.conf nie jest obsługiwany przez tę aplikację".into());
@@ -52,15 +61,23 @@ type Section = (String, Vec<(String, String)>);
 
 pub fn sections(text: &str) -> Vec<Section> {
     let mut out: Vec<Section> = Vec::new();
+    let mut current: Option<usize> = None;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            out.push((name.to_string(), Vec::new()));
-        } else if let (Some((k, v)), Some(cur)) = (line.split_once('='), out.last_mut()) {
-            cur.1.push((k.trim().to_string(), v.trim().to_string()));
+            // Merge duplicate [name] sections (matching rclone's INI parser, where later keys win)
+            // so duplicate sections never produce duplicate rows in the UI.
+            if let Some(idx) = out.iter().position(|(n, _)| n == name) {
+                current = Some(idx);
+            } else {
+                out.push((name.to_string(), Vec::new()));
+                current = Some(out.len() - 1);
+            }
+        } else if let (Some((k, v)), Some(idx)) = (line.split_once('='), current) {
+            out[idx].1.push((k.trim().to_string(), v.trim().to_string()));
         }
     }
     out
@@ -109,7 +126,12 @@ pub fn existing_client(text: &str) -> Option<(String, String)> {
     sections(text)
         .iter()
         .filter(|s| get(s, "type") == Some("drive"))
-        .find_map(|s| Some((get(s, "client_id").filter(|v| !v.is_empty())?.to_string(), get(s, "client_secret")?.to_string())))
+        .find_map(|s| {
+            Some((
+                get(s, "client_id").filter(|v| !v.is_empty())?.to_string(),
+                get(s, "client_secret").filter(|v| !v.is_empty())?.to_string(),
+            ))
+        })
 }
 
 pub fn new_section(name: &str, client_id: &str, client_secret: &str) -> String {
@@ -137,7 +159,8 @@ pub fn append_section_to(path: &Path, section: &str) -> io::Result<()> {
 }
 
 pub fn append_section(section: &str) -> io::Result<()> {
-    append_section_to(&conf_path(), section)
+    let path = conf_path_checked().map_err(|e| io::Error::new(io::ErrorKind::NotFound, e))?;
+    append_section_to(&path, section)
 }
 
 #[cfg(test)]
@@ -167,6 +190,14 @@ mod tests {
         let text = "# [commented]\n; comment = ignored\n[acc]\ntype = drive\n# gdrive_sync = true\ngdrive_sync = false\ngdrive_sync = true\n; token = fake\n";
         assert_eq!(managed_remotes(text), vec!["acc"]);
         assert!(!has_token(text, "acc"));
+    }
+
+    #[test]
+    fn duplicate_sections_merge_and_empty_secret_is_skipped() {
+        let dup = "[acc]\ntype = drive\ngdrive_sync = true\n\n[acc]\ngdrive_sync = true\n";
+        assert_eq!(managed_remotes(dup), vec!["acc"]);
+        let empty_sec = "[a]\ntype = drive\nclient_id = id1\nclient_secret = \n\n[b]\ntype = drive\nclient_id = id2\nclient_secret = sec2\n";
+        assert_eq!(existing_client(empty_sec), Some(("id2".into(), "sec2".into())));
     }
 
     #[test]

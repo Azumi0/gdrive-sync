@@ -25,11 +25,11 @@ pub fn call(sock: &Path, method: &str, params: &Value) -> io::Result<Value> {
     s.set_write_timeout(Some(Duration::from_secs(3)))?;
     let body = params.to_string();
     // HTTP/1.0 so the server closes the connection after the reply and we can read to EOF.
-    write!(
-        s,
+    let req = format!(
         "POST /{method} HTTP/1.0\r\nHost: rclone\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
-    )?;
+    );
+    s.write_all(req.as_bytes())?;
     let mut buf = Vec::new();
     s.read_to_end(&mut buf)?;
     parse_response(&buf)
@@ -87,19 +87,27 @@ pub struct Transfer {
 }
 
 /// Combine `vfs/queue` (pending and running uploads) with `core/stats` (byte progress, and downloads).
-pub fn parse_transfers(queue: &Value, stats: &Value) -> Vec<Transfer> {
+/// Fails closed if `vfs/queue` does not contain a `"queue"` array.
+pub fn parse_transfers(queue: &Value, stats: &Value) -> io::Result<Vec<Transfer>> {
+    let entries = queue.get("queue").and_then(Value::as_array).ok_or_else(|| bad("brak tablicy queue w odpowiedzi vfs/queue"))?;
     let moving = stats["transferring"].as_array().cloned().unwrap_or_default();
     let progress = |name: &str| moving.iter().find(|t| t["name"] == name).and_then(|t| t["bytes"].as_u64()).unwrap_or(0);
     let mut out = Vec::new();
     let mut queued_names = Vec::new();
-    for q in queue["queue"].as_array().into_iter().flatten() {
+    for q in entries {
         let name = q["name"].as_str().unwrap_or("?").to_string();
         let uploading = q["uploading"].as_bool().unwrap_or(false);
+        let starts_in = if uploading {
+            None
+        } else {
+            let exp = q["expiry"].as_f64().unwrap_or(0.0);
+            (exp > 0.0).then(|| exp.ceil() as u64)
+        };
         out.push(Transfer {
             size: q["size"].as_u64().unwrap_or(0),
             bytes: if uploading { progress(&name) } else { 0 },
             kind: if uploading { Kind::Uploading } else { Kind::Queued },
-            starts_in: if uploading { None } else { Some(q["expiry"].as_f64().unwrap_or(0.0).max(0.0).ceil() as u64) },
+            starts_in,
             name: name.clone(),
         });
         queued_names.push(name);
@@ -116,14 +124,31 @@ pub fn parse_transfers(queue: &Value, stats: &Value) -> Vec<Transfer> {
             });
         }
     }
-    out
+    Ok(out)
+}
+
+/// Active VFS cache `(data_dir, meta_dir)` from `vfs/stats`, or `None` if disk cache is off.
+/// Fails closed if `diskCache` is present without valid non-empty `path` and `pathMeta`.
+pub fn parse_cache_dirs(stats: &Value) -> io::Result<Option<(PathBuf, PathBuf)>> {
+    let Some(dc) = stats.get("diskCache").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let data = dc.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| bad("brak diskCache.path w vfs/stats"))?;
+    let meta = dc.get("pathMeta").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| bad("brak diskCache.pathMeta w vfs/stats"))?;
+    Ok(Some((PathBuf::from(data), PathBuf::from(meta))))
 }
 
 pub fn fetch_transfers(account: &str) -> io::Result<Vec<Transfer>> {
     let sock = socket_path(account);
     let queue = call(&sock, "vfs/queue", &json!({}))?;
     let stats = call(&sock, "core/stats", &json!({}))?;
-    Ok(parse_transfers(&queue, &stats))
+    parse_transfers(&queue, &stats)
+}
+
+pub fn fetch_cache_dirs(account: &str) -> io::Result<Option<(PathBuf, PathBuf)>> {
+    let sock = socket_path(account);
+    let stats = call(&sock, "vfs/stats", &json!({}))?;
+    parse_cache_dirs(&stats)
 }
 
 #[cfg(test)]
@@ -149,22 +174,64 @@ mod tests {
     fn queue_and_stats_become_transfers() {
         let queue = json!({"queue": [
             {"name": "big.bin", "size": 4000000, "expiry": -3.0, "uploading": true},
-            {"name": "docs/a.txt", "size": 6, "expiry": 2.2, "uploading": false}
+            {"name": "docs/a.txt", "size": 6, "expiry": 2.2, "uploading": false},
+            {"name": "docs/b.txt", "size": 9, "expiry": -1.5, "uploading": false}
         ]});
         let stats = json!({"transferring": [
             {"name": "big.bin", "bytes": 3076096, "size": 4000000},
             {"name": "movie.mkv", "bytes": 10, "size": 100}
         ]});
-        let t = parse_transfers(&queue, &stats);
-        assert_eq!(t.len(), 3);
+        let t = parse_transfers(&queue, &stats).unwrap();
+        assert_eq!(t.len(), 4);
         assert_eq!((t[0].kind.clone(), t[0].bytes, t[0].starts_in), (Kind::Uploading, 3076096, None));
         assert_eq!((t[1].kind.clone(), t[1].starts_in), (Kind::Queued, Some(3)));
-        assert_eq!((t[2].name.as_str(), t[2].kind.clone()), ("movie.mkv", Kind::Downloading));
+        assert_eq!((t[2].kind.clone(), t[2].starts_in), (Kind::Queued, None));
+        assert_eq!((t[3].name.as_str(), t[3].kind.clone()), ("movie.mkv", Kind::Downloading));
     }
 
     #[test]
-    fn empty_replies_give_no_transfers() {
-        assert!(parse_transfers(&json!({"queue": []}), &json!({})).is_empty());
+    fn empty_replies_give_no_transfers_and_missing_queue_fails_closed() {
+        assert!(parse_transfers(&json!({"queue": []}), &json!({})).unwrap().is_empty());
+        assert!(parse_transfers(&json!({}), &json!({})).is_err());
+        assert!(parse_transfers(&json!({"queue": null}), &json!({})).is_err());
+    }
+
+    #[test]
+    fn cache_dirs_parse_or_fail_closed() {
+        let stats = json!({"diskCache": {"path": "/c/vfs/acc{h}", "pathMeta": "/c/vfsMeta/acc{h}"}});
+        assert_eq!(parse_cache_dirs(&stats).unwrap(), Some((PathBuf::from("/c/vfs/acc{h}"), PathBuf::from("/c/vfsMeta/acc{h}"))));
+        assert_eq!(parse_cache_dirs(&json!({})).unwrap(), None);
+        assert!(parse_cache_dirs(&json!({"diskCache": {"path": "/c/vfs/acc"}})).is_err());
+    }
+
+    #[test]
+    fn call_round_trips_over_real_unix_socket() {
+        use std::os::unix::net::UnixListener;
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("rc.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            for reply in [
+                b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"queue\":[]}".as_slice(),
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n{\"ok\":1}\r\n0\r\n\r\n".as_slice(),
+                b"HTTP/1.0 500 Internal Server Error\r\n\r\nboom".as_slice(),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 512];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    req.extend_from_slice(&buf[..n]);
+                }
+                assert!(String::from_utf8_lossy(&req).starts_with("POST /"));
+                stream.write_all(reply).unwrap();
+            }
+        });
+        assert_eq!(call(&sock, "vfs/queue", &json!({})).unwrap(), json!({"queue": []}));
+        assert_eq!(call(&sock, "vfs/stats", &json!({})).unwrap(), json!({"ok": 1}));
+        assert!(call(&sock, "vfs/queue", &json!({})).unwrap_err().to_string().contains("500"));
+        server.join().unwrap();
     }
 
     #[test]

@@ -38,7 +38,7 @@ Upewnij się, że `~/.local/bin` jest w `PATH`. Uruchom `gdrive-sync` albo wybie
 
 ## Użycie
 
-1. **Dodaj konto**: podaj nazwę (litery, cyfry, `_`, `-`), Client ID i Client secret, kliknij „Zaloguj w przeglądarce” i zezwól na dostęp. Aplikacja zapisuje konto w `rclone.conf` (tam, gdzie szuka go rclone: `$RCLONE_CONFIG`, `~/.config/rclone/rclone.conf` albo stary `~/.rclone.conf`, jeśli tylko on istnieje), instaluje szablon usługi i włącza usługę. Pliki pojawiają się w `~/GoogleDrive/<nazwa>`. Dla drugiego konta Client ID i secret są podpowiadane.
+1. **Dodaj konto**: podaj nazwę (1–32 znaki, zaczyna się od litery lub cyfry, dalej litery, cyfry, `_`, `-`), Client ID i Client secret, kliknij „Zaloguj w przeglądarce” i zezwól na dostęp. Aplikacja zapisuje konto w `rclone.conf` (tam, gdzie szuka go rclone: `$RCLONE_CONFIG`, `~/.config/rclone/rclone.conf` albo stary `~/.rclone.conf`, jeśli tylko on istnieje), instaluje szablon usługi i włącza usługę. Pliki pojawiają się w `~/GoogleDrive/<nazwa>`. Dla drugiego konta Client ID i secret są podpowiadane.
 2. **Okno główne**: liczba kont, stan każdego z nich (działa / uruchamianie / zatrzymane / błąd z ostatnią linią logu), liczba plików w kolejce i lista przesyłanych plików z postępem. Lista odświeża się co 2 s.
 3. **Przyciski przy koncie** (każdy ma podpowiedź po najechaniu, także gdy jest nieaktywny): zatrzymaj/uruchom usługę, otwórz folder, zaloguj ponownie, usuń konto. „Zatrzymaj” wyłącza też start po zalogowaniu (`systemctl --user disable --now`), a „Uruchom” go przywraca (`enable --now`). Gdy w kolejce są pliki, zatrzymanie wymaga potwierdzenia. „Zaloguj ponownie” restartuje usługę tylko wtedy, gdy nie działa (np. jest w błędzie); działającej nie rusza, żeby nie odmontować otwartych plików, a rclone sam wczyta nowy token z `rclone.conf`, gdy stary przestanie działać. Aplikacja nie wie, które konto Google wybrano (backend Drive w rclone tego nie podaje), więc po ponownym logowaniu działającego konta zawsze przypomina: jeśli to **inne** konto, zatrzymaj i uruchom usługę, żeby przełączyć się od razu. Przy koncie w stanie „błąd” przycisk „Kopiuj prompt diagnostyczny” kopiuje do schowka gotowy prompt dla Claude Code (ścieżki, komendy, ostatnie linie logu rclone, bez sekretów).
 4. **Usuń konto** zatrzymuje usługę i kasuje konto z rclone (razem z tokenem). Pliki na Dysku nie są ruszane. Usunięcie jest odmawiane, dopóki czekają niewysłane pliki albo nie da się tego sprawdzić; po usunięciu kasowany jest też cache rclone tego konta. Dostęp aplikacji możesz dodatkowo odebrać na [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
@@ -52,7 +52,7 @@ Kolejka wysyłania:
 
 Tylko te, które sama dodała (sekcja w `rclone.conf` ze znacznikiem `gdrive_sync = true`). Twoje własne remote'y Google Drive w `rclone.conf` są ignorowane: nie pojawiają się na liście i nie da się ich z okna usunąć.
 
-Konto utworzone wcześniej (starszą wersją aplikacji albo ręcznie) wpuścisz do okna tak: `rclone config update NAZWA gdrive_sync true --non-interactive >/dev/null` (nie zmienia usługi; `./install.sh NAZWA` robi to samo i dodatkowo ją włącza).
+Konto utworzone wcześniej (starszą wersją aplikacji albo ręcznie) wpuścisz do okna tak: `rclone config update NAZWA gdrive_sync true config_refresh_token=false --non-interactive >/dev/null` (nie zmienia usługi; `./install.sh NAZWA` robi to samo i dodatkowo ją włącza).
 
 ## Bez okna (tylko terminal)
 
@@ -81,16 +81,16 @@ Przed startem usługa odmontowuje martwy punkt montowania i usuwa stary socket p
 cargo test
 ```
 
-Testy: klient rc (odpowiedzi zwykłe i `chunked`, mapowanie kolejki na listę), parsowanie i zapis `rclone.conf`, walidacja nazw, stany usług systemd, wykrywanie pytań i adresu logowania rclone, stan `auto-restart` jako błąd, wykrywanie niewysłanych plików w cache, instalacja szablonu bez nadpisywania oraz test logowania (sukces, błąd, anulowanie) z atrapą `rclone` w PATH.
+Testy: klient rc (odpowiedzi zwykłe i `chunked`, gniazdo Unix, mapowanie kolejki i ścieżek cache, fail-closed przy brakującej tablicy `queue`), parsowanie i zapis `rclone.conf`, walidacja nazw, stany usług systemd (w tym `auto-restart` jako błąd i `deactivating` jako zatrzymywanie), wykrywanie pytań i adresu logowania rclone, wykrywanie niewysłanych plików w cache (także w starych katalogach `<konto>{skrót}` przy działającej usłudze), instalacja szablonu bez nadpisywania oraz testy logowania, ponownego logowania i usuwania z atrapami `rclone` i `systemctl` w `PATH`.
 
 Sprawdzono ręcznie na prawdziwym systemd i rclone, z lokalnym katalogiem zamiast Google (ten przebieg dotyczył wersji sprzed poprawek z code review: znacznika kont, skanu cache dla zatrzymanych kont i instalacji szablonu tylko gdy go brak; po nich działają testy automatyczne, ale ręcznie na systemd nie powtórzono): start i restart usługi po `kill -9`, wznowienie kolejki po restarcie, lista plików z postępem w oknie, dodanie konta z atrapą logowania, usunięcie konta i wycofanie anulowanego logowania. Skan cache sprawdzono też na prawdziwym cache rclone 1.69.3: plik zapisany przez `rclone mount` z flagą backendu w linii poleceń i niewysłany (proces zabity) leży w `vfsMeta/<konto>{skrót}` i jest liczony jako czekający na wysłanie.
 
-**Nie sprawdzono** z prawdziwym Dyskiem Google: logowania OAuth (adres, zgody, zapis tokenu), pobierania adresu e-mail konta, działania `--drive-export-formats desktop` i zachowania przy limitach API. Pierwsze podłączenie konta traktuj jako test.
+**Nie sprawdzono** z prawdziwym Dyskiem Google: logowania OAuth (adres, zgody, zapis tokenu), działania `--drive-export-formats desktop` i zachowania przy limitach API. Pierwsze podłączenie konta traktuj jako test.
 
 ## Rozwiązywanie problemów
 
 - **Stan „błąd”, w logu `invalid_grant`**: token wygasł (tryb „Testowanie” = 7 dni). Kliknij „Zaloguj ponownie”.
-- **Stan „błąd”, `not found in /etc/mtab` lub `File exists`**: martwy punkt montowania. Usługa sama próbuje go odmontować przy starcie; ręcznie: `fusermount3 -uz ~/GoogleDrive/<konto>`.
+- **Stan „błąd”, `Transport endpoint is not connected` lub `File exists`**: martwy punkt montowania. Usługa sama próbuje go odmontować przy starcie; ręcznie: `fusermount3 -uz ~/GoogleDrive/<konto>`.
 - **Logi usługi**: `journalctl --user -u rclone-gdrive@<konto> -f`.
 - **Pliki czekają w kolejce i nie znikają**: sprawdź stan i logi usługi; kolejka rusza dopiero, gdy konto działa.
 
