@@ -1,10 +1,10 @@
 [Unit]
 Description=rclone mount of Google Drive remote %i
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=notify
+# No After=network-online.target: it is not synchronised with the system manager in a user session,
+# so Restart= is what covers "network not up yet".
 # A crashed mount leaves a dead mountpoint and a stale rc socket; clear both so the restart can succeed.
 ExecStartPre=-/usr/bin/rm -f %t/rclone-gdrive-%i.sock
 ExecStartPre=-/usr/bin/fusermount3 -uz %h/GoogleDrive/%i
@@ -15,7 +15,8 @@ ExecStart=/usr/bin/rclone mount %i: %h/GoogleDrive/%i \
   --drive-use-trash=true --drive-export-formats desktop \
   --rc --rc-addr unix://%t/rclone-gdrive-%i.sock --rc-no-auth \
   --log-level NOTICE
-ExecStop=/usr/bin/fusermount3 -u %h/GoogleDrive/%i
+# "-": a busy mount (file manager open) must not turn a normal stop into a failure; rclone unmounts on SIGTERM anyway.
+ExecStop=-/usr/bin/fusermount3 -u %h/GoogleDrive/%i
 Restart=on-failure
 RestartSec=10
 

@@ -190,7 +190,7 @@ component AccountItem inherits Rectangle {
                 alignment: end;
                 if root.item.health == Health.running || root.item.health == Health.starting : IconButton {
                     icon: @image-url("icons/stop.svg");
-                    tip: root.item.queued > 0 ? "Zatrzymaj usługę (w kolejce są pliki, zapytam o potwierdzenie)" : "Zatrzymaj usługę (nie wystartuje po zalogowaniu)";
+                    tip: root.item.queued > 0 ? "Zatrzymaj usługę (zapytam o potwierdzenie: w kolejce są pliki)" : "Zatrzymaj usługę (nie wystartuje po zalogowaniu)";
                     clicked => { root.halt(); }
                 }
                 if root.item.health == Health.stopped || root.item.health == Health.failed : IconButton {

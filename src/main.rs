@@ -14,8 +14,8 @@ slint::include_modules!();
 thread_local! {
     // UI-thread only; the poller thread reaches them through upgrade_in_event_loop.
     static MODELS: RefCell<Option<(Rc<VecModel<AccountRow>>, Rc<VecModel<TransferRow>>)>> = const { RefCell::new(None) };
-    // Pending uploads per account from the latest poll, to warn before a removal.
-    static QUEUES: RefCell<Vec<(String, usize)>> = const { RefCell::new(Vec::new()) };
+    // Pending uploads per account from the latest poll (None = running but rclone does not answer).
+    static QUEUES: RefCell<Vec<(String, Option<usize>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Update a list model row by row. `set_vec` would rebuild every row, and a rebuilt row loses its
@@ -74,7 +74,9 @@ fn apply(ui: &AppWindow, accounts: Vec<Account>) {
     }
     transfers.sort_by_key(|(o, _)| *o);
     st.set_summary_queued(accounts.iter().map(pending).sum::<usize>().to_string().into());
-    QUEUES.with(|q| *q.borrow_mut() = accounts.iter().map(|a| (a.name.clone(), pending(a))).collect());
+    QUEUES.with(|q| {
+        *q.borrow_mut() = accounts.iter().map(|a| (a.name.clone(), (a.health != Sys::Running || a.rc_ok).then(|| pending(a)))).collect()
+    });
     MODELS.with(|m| {
         if let Some((am, tm)) = m.borrow().as_ref() {
             sync(am, rows);
@@ -93,7 +95,9 @@ fn stop_in_background(w: &slint::Weak<AppWindow>, name: String) {
 }
 
 fn xdg_open(arg: &str) {
-    let _ = Command::new("xdg-open").arg(arg).spawn();
+    if let Ok(mut child) = Command::new("xdg-open").arg(arg).spawn() {
+        std::thread::spawn(move || drop(child.wait())); // reap it, or it stays a zombie until we exit
+    }
 }
 
 fn show_message(ui: &slint::Weak<AppWindow>, title: &str, text: String) {
@@ -117,6 +121,7 @@ fn main() -> Result<(), slint::PlatformError> {
     MODELS.with(|m| *m.borrow_mut() = Some((accounts_model, transfers_model)));
 
     let cancel = Arc::new(AtomicBool::new(false));
+    let login_running = Arc::new(AtomicBool::new(false));
 
     // --- add / re-login -------------------------------------------------------------
     {
@@ -137,7 +142,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let w = ui.as_weak();
-        let cancel = cancel.clone();
+        let (cancel, login_running) = (cancel.clone(), login_running.clone());
         st.on_add_submit(move || {
             let ui = w.upgrade().unwrap();
             let st = ui.global::<AppState>();
@@ -163,7 +168,8 @@ fn main() -> Result<(), slint::PlatformError> {
             st.set_add_url("".into());
             st.set_add_status("Otwieram przeglądarkę — zaloguj się na konto Google i zezwól na dostęp…".into());
             cancel.store(false, Ordering::SeqCst);
-            let (w, cancel) = (w.clone(), cancel.clone());
+            let (w, cancel, login_running) = (w.clone(), cancel.clone(), login_running.clone());
+            login_running.store(true, Ordering::SeqCst);
             std::thread::spawn(move || {
                 let result = {
                     let w2 = w.clone();
@@ -173,6 +179,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     actions::add_account(&name, (!locked).then_some((id, secret)), on_url, &cancel)
                 };
                 let was_cancelled = cancel.load(Ordering::SeqCst);
+                login_running.store(false, Ordering::SeqCst);
                 let _ = w.upgrade_in_event_loop(move |ui| {
                     let st = ui.global::<AppState>();
                     st.set_add_busy(false);
@@ -229,12 +236,13 @@ fn main() -> Result<(), slint::PlatformError> {
         st.on_stop(move |name| {
             let ui = w.upgrade().unwrap();
             let st = ui.global::<AppState>();
-            let queued = QUEUES.with(|q| q.borrow().iter().find(|(n, _)| n.as_str() == name.as_str()).map(|(_, c)| *c).unwrap_or(0));
-            if queued == 0 {
+            // Not in the list yet (first poll still pending) counts as unknown, like an rc that does not answer.
+            let queued = QUEUES.with(|q| q.borrow().iter().find(|(n, _)| n.as_str() == name.as_str()).and_then(|e| e.1));
+            if queued == Some(0) {
                 stop_in_background(&w, name.to_string());
             } else {
                 st.set_stop_name(name);
-                st.set_stop_queued(queued as i32);
+                st.set_stop_queued(queued.map_or(-1, |n| n as i32));
                 st.set_stop_visible(true);
             }
         });
@@ -269,7 +277,7 @@ fn main() -> Result<(), slint::PlatformError> {
         st.on_remove_ask(move |name| {
             let ui = w.upgrade().unwrap();
             let st = ui.global::<AppState>();
-            let queued = QUEUES.with(|q| q.borrow().iter().find(|(n, _)| n.as_str() == name.as_str()).map(|(_, c)| *c).unwrap_or(0));
+            let queued = QUEUES.with(|q| q.borrow().iter().find(|(n, _)| n.as_str() == name.as_str()).and_then(|e| e.1).unwrap_or(0));
             st.set_remove_name(name);
             st.set_remove_queued(queued as i32);
             st.set_remove_visible(true);
@@ -312,7 +320,17 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    ui.run()
+    let result = ui.run();
+    // Closing the window mid-login must not leave rclone holding the OAuth port (53682) or a token-less account behind:
+    // the login thread kills its child and rolls back when it sees `cancel`.
+    cancel.store(true, Ordering::SeqCst);
+    for _ in 0..30 {
+        if !login_running.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    result
 }
 
 #[cfg(test)]

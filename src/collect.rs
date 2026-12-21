@@ -5,6 +5,7 @@ use crate::rc::{self, Transfer};
 use crate::{conf, systemd};
 use std::collections::HashMap;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -28,6 +29,9 @@ pub struct Account {
 pub fn health(info: &systemd::UnitInfo) -> Health {
     match (info.active.as_str(), info.sub.as_str()) {
         ("active", _) => Health::Running,
+        // Restart=on-failure with RestartSec=10 never trips systemd's start limit, so a dead login
+        // (invalid_grant) loops here forever: that is a failure, not "starting".
+        ("activating", "auto-restart") => Health::Failed,
         ("activating" | "reloading", _) => Health::Starting,
         ("failed", _) => Health::Failed,
         _ => Health::Stopped,
@@ -36,13 +40,17 @@ pub fn health(info: &systemd::UnitInfo) -> Health {
 
 #[derive(Default)]
 pub struct Collector {
-    emails: HashMap<String, (String, Instant)>,
+    // Filled by short-lived threads: `rclone config userinfo` is a network call and must not stall the poll.
+    emails: Arc<Mutex<HashMap<String, (String, Instant)>>>,
 }
 
 impl Collector {
     pub fn collect(&mut self) -> Vec<Account> {
-        let names = conf::drive_remotes(&conf::read());
-        let infos = systemd::states(&names);
+        let names = conf::managed_remotes(&conf::read());
+        let (infos, problem) = match systemd::states(&names) {
+            Ok(i) => (i, String::new()),
+            Err(e) => (HashMap::new(), format!("nie można odczytać stanu usług systemd: {e}")),
+        };
         names
             .into_iter()
             .map(|name| {
@@ -56,6 +64,7 @@ impl Collector {
                     (Vec::new(), false)
                 };
                 let detail = match h {
+                    _ if !problem.is_empty() => problem.clone(),
                     Health::Failed | Health::Starting => systemd::last_log_line(&name),
                     Health::Running if !rc_ok => "brak połączenia ze stanem rclone".into(),
                     _ => String::new(),
@@ -66,21 +75,28 @@ impl Collector {
             .collect()
     }
 
-    /// Looked up through rclone once (a network call), then cached; failures are retried after a minute.
+    /// Looked up through rclone once, in the background, then cached; failures are retried after a minute.
     fn email(&mut self, name: &str) -> String {
-        if let Some((e, at)) = self.emails.get(name) {
+        let mut cache = self.emails.lock().unwrap();
+        if let Some((e, at)) = cache.get(name) {
             if !e.is_empty() || at.elapsed() < Duration::from_secs(60) {
                 return e.clone();
             }
         }
-        let e = fetch_email(name).unwrap_or_default();
-        self.emails.insert(name.to_string(), (e.clone(), Instant::now()));
-        e
+        // The placeholder doubles as "lookup in flight", so no second thread is started for this name.
+        cache.insert(name.to_string(), (String::new(), Instant::now()));
+        drop(cache);
+        let (cache, name) = (self.emails.clone(), name.to_string());
+        std::thread::spawn(move || {
+            let e = fetch_email(&name).unwrap_or_default();
+            cache.lock().unwrap().insert(name, (e, Instant::now()));
+        });
+        String::new()
     }
 }
 
 fn fetch_email(name: &str) -> Option<String> {
-    let out = Command::new("rclone").args(["config", "userinfo", &format!("{name}:"), "--json"]).output().ok()?;
+    let out = Command::new("timeout").args(["20", "rclone", "config", "userinfo", &format!("{name}:"), "--json"]).output().ok()?;
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     v.as_object()?.iter().find(|(k, _)| k.to_ascii_lowercase().contains("mail"))?.1.as_str().map(str::to_string)
 }
@@ -107,7 +123,8 @@ mod tests {
     #[test]
     fn unit_state_maps_to_health() {
         assert_eq!(health(&info("active", "running")), Health::Running);
-        assert_eq!(health(&info("activating", "auto-restart")), Health::Starting);
+        assert_eq!(health(&info("activating", "auto-restart")), Health::Failed);
+        assert_eq!(health(&info("activating", "start")), Health::Starting);
         assert_eq!(health(&info("failed", "failed")), Health::Failed);
         assert_eq!(health(&info("inactive", "dead")), Health::Stopped);
     }

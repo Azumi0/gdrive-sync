@@ -48,17 +48,21 @@ Kolejka wysyłania:
 - Zatrzymanie usługi **nie kończy** wysyłania. Pliki czekające w kolejce zostają w pamięci podręcznej i są wysyłane po następnym starcie **tego samego konta**. Dlatego aplikacja odmawia usunięcia konta, dopóki w kolejce są pliki.
 - Plik zapisany na ułamek sekundy przed zatrzymaniem usługi albo wylogowaniem (zanim trafi do kolejki) może zostać utracony. To samo dotyczy pliku zapisywanego w trakcie zamykania.
 
+## Które konta pokazuje okno
+
+Tylko te, które sama dodała (sekcja w `rclone.conf` ze znacznikiem `gdrive_sync = true`). Twoje własne remote'y Google Drive w `rclone.conf` są ignorowane: nie pojawiają się na liście i nie da się ich z okna usunąć.
+
 ## Bez okna (tylko terminal)
 
 ```bash
-./install.sh nazwa1 nazwa2   # remote'y muszą już istnieć w `rclone config`
+./install.sh nazwa1 nazwa2   # remote'y muszą już istnieć w `rclone config`; skrypt dopisuje do nich znacznik `gdrive_sync = true`
 systemctl --user status rclone-gdrive@nazwa1
 systemctl --user disable --now rclone-gdrive@nazwa1
 ```
 
 ## Ustawienia mountu
 
-W [`rclone-gdrive@.service`](rclone-gdrive@.service): `--vfs-cache-max-size 10G`, `--vfs-cache-max-age 24h`, `--dir-cache-time 5m`, `--poll-interval 1m` (zmiany z Dysku widać po ok. minucie), `--drive-use-trash=true` oraz `--drive-export-formats desktop` (Dokumenty/Arkusze Google jako skróty otwierane w przeglądarce). Po zmianie pliku zainstaluj go ponownie (aplikacja robi to przy dodaniu konta, a ręcznie: skopiuj do `~/.config/systemd/user/`, `systemctl --user daemon-reload`, `systemctl --user restart 'rclone-gdrive@*'`).
+W [`rclone-gdrive@.service`](rclone-gdrive@.service): `--vfs-cache-max-size 10G`, `--vfs-cache-max-age 24h`, `--dir-cache-time 5m`, `--poll-interval 1m` (zmiany z Dysku widać po ok. minucie), `--drive-use-trash=true` oraz `--drive-export-formats desktop` (Dokumenty/Arkusze Google jako skróty otwierane w przeglądarce). Aplikacja instaluje ten plik tylko wtedy, gdy go jeszcze nie ma, więc ręczne zmiany w zainstalowanej kopii (`~/.config/systemd/user/`) nie są nadpisywane; żeby wziąć nowszy szablon, usuń tę kopię i dodaj konto albo uruchom istniejące (aplikacja zainstaluje szablon na nowo). Po zmianie pliku zainstaluj go ponownie ręcznie: skopiuj do `~/.config/systemd/user/`, `systemctl --user daemon-reload`, `systemctl --user restart 'rclone-gdrive@*'`).
 
 Przed startem usługa odmontowuje martwy punkt montowania i usuwa stary socket po awarii. Bez tego restart po `kill -9` kończył się błędem.
 
@@ -75,7 +79,7 @@ Przed startem usługa odmontowuje martwy punkt montowania i usuwa stary socket p
 cargo test
 ```
 
-12 testów jednostkowych: klient rc (odpowiedzi zwykłe i `chunked`, mapowanie kolejki na listę), parsowanie i zapis `rclone.conf`, walidacja nazw, stany usług systemd, wykrywanie pytań i adresu logowania rclone.
+Testy: klient rc (odpowiedzi zwykłe i `chunked`, mapowanie kolejki na listę), parsowanie i zapis `rclone.conf`, walidacja nazw, stany usług systemd, wykrywanie pytań i adresu logowania rclone, stan `auto-restart` jako błąd, wykrywanie niewysłanych plików w cache, instalacja szablonu bez nadpisywania oraz test logowania (sukces, błąd, anulowanie) z atrapą `rclone` w PATH.
 
 Przed publikacją sprawdzono ręcznie na prawdziwym systemd i rclone, z lokalnym katalogiem zamiast Google: start i restart usługi po `kill -9`, wznowienie kolejki po restarcie, lista plików z postępem w oknie, dodanie konta z atrapą logowania, usunięcie konta i wycofanie anulowanego logowania.
 

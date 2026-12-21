@@ -42,6 +42,19 @@ pub fn drive_remotes(text: &str) -> Vec<String> {
     sections(text).iter().filter(|s| get(s, "type") == Some("drive")).map(|s| s.0.clone()).collect()
 }
 
+/// Key written into every section this app creates. Remotes without it (the user's own) are never listed,
+/// started, or deleted by the GUI.
+pub const MARKER: &str = "gdrive_sync";
+
+/// The accounts this app manages: Drive remotes it created, whose names are safe to use as a unit/dir/argument.
+pub fn managed_remotes(text: &str) -> Vec<String> {
+    sections(text)
+        .iter()
+        .filter(|s| get(s, "type") == Some("drive") && get(s, MARKER) == Some("true") && valid_name(&s.0))
+        .map(|s| s.0.clone())
+        .collect()
+}
+
 pub fn has_token(text: &str, name: &str) -> bool {
     sections(text).iter().any(|s| s.0 == name && get(s, "token").is_some_and(|t| !t.is_empty()))
 }
@@ -71,7 +84,7 @@ pub fn existing_client(text: &str) -> Option<(String, String)> {
 }
 
 pub fn new_section(name: &str, client_id: &str, client_secret: &str) -> String {
-    format!("[{name}]\ntype = drive\nclient_id = {client_id}\nclient_secret = {client_secret}\nscope = drive\n")
+    format!("[{name}]\ntype = drive\nclient_id = {client_id}\nclient_secret = {client_secret}\nscope = drive\n{MARKER} = true\n")
 }
 
 pub fn append_section(section: &str) -> io::Result<()> {
@@ -100,6 +113,13 @@ mod tests {
         assert!(!has_token(CONF, "two"));
         assert!(exists(CONF, "local") && !exists(CONF, "nope"));
         assert_eq!(existing_client(CONF), Some(("id1".into(), "sec1".into())));
+    }
+
+    #[test]
+    fn only_marked_remotes_with_safe_names_are_managed() {
+        let text = "[mine]\ntype = drive\n\n[ok]\ntype = drive\ngdrive_sync = true\n\n[my drive]\ntype = drive\ngdrive_sync = true\n\n[alias]\ntype = alias\ngdrive_sync = true\n";
+        assert_eq!(managed_remotes(text), vec!["ok"]);
+        assert_eq!(managed_remotes(&new_section("n", "i", "s")), vec!["n"]);
     }
 
     #[test]

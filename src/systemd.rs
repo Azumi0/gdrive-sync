@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const UNIT_TEMPLATE: &str = include_str!("../rclone-gdrive@.service");
@@ -31,15 +31,24 @@ fn systemctl(args: &[&str]) -> Result<String, String> {
     run("systemctl", &a)
 }
 
+/// Writes the template only when it is missing: an installed copy may have been tuned by hand
+/// (see "Ustawienia mountu" in the README) and must not be silently reverted.
+pub fn install_template_in(dir: &Path) -> io::Result<bool> {
+    let path = dir.join("rclone-gdrive@.service");
+    if path.exists() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(&path, UNIT_TEMPLATE)?;
+    Ok(true)
+}
+
 pub fn install_template() -> io::Result<()> {
     let dir = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/systemd/user");
-    let path = dir.join("rclone-gdrive@.service");
-    if std::fs::read_to_string(&path).is_ok_and(|t| t == UNIT_TEMPLATE) {
-        return Ok(());
+    if install_template_in(&dir)? {
+        systemctl(&["daemon-reload"]).map_err(io::Error::other)?;
     }
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(&path, UNIT_TEMPLATE)?;
-    systemctl(&["daemon-reload"]).map(|_| ()).map_err(io::Error::other)
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -69,14 +78,16 @@ pub fn parse_show(out: &str) -> HashMap<String, UnitInfo> {
     map
 }
 
-pub fn states(accounts: &[String]) -> HashMap<String, UnitInfo> {
+/// Unit state per account. A failure (no systemctl, no user session) is returned, not hidden as "stopped".
+/// The names must already be valid (see `conf::managed_remotes`): one odd name would make systemctl fail for all.
+pub fn states(accounts: &[String]) -> Result<HashMap<String, UnitInfo>, String> {
     if accounts.is_empty() {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
     let units: Vec<String> = accounts.iter().map(|a| unit(a)).collect();
     let mut args = vec!["show", "-p", "Id,ActiveState,SubState"];
     args.extend(units.iter().map(String::as_str));
-    systemctl(&args).map(|o| parse_show(&o)).unwrap_or_default()
+    systemctl(&args).map(|o| parse_show(&o))
 }
 
 pub fn enable_now(account: &str) -> Result<(), String> {
@@ -84,11 +95,15 @@ pub fn enable_now(account: &str) -> Result<(), String> {
 }
 
 pub fn start(account: &str) -> Result<(), String> {
+    install_template().map_err(|e| format!("nie można zainstalować usługi systemd: {e}"))?;
     let _ = systemctl(&["reset-failed", &unit(account)]);
     systemctl(&["enable", "--now", &unit(account)]).map(|_| ())
 }
 
+/// Used after a new login; also re-enables an account that had been stopped, since it is being used again.
 pub fn restart(account: &str) -> Result<(), String> {
+    install_template().map_err(|e| format!("nie można zainstalować usługi systemd: {e}"))?;
+    systemctl(&["enable", &unit(account)])?;
     systemctl(&["restart", &unit(account)]).map(|_| ())
 }
 
@@ -140,6 +155,17 @@ mod tests {
         assert!(is_systemd_noise("rclone-gdrive@x.service: Failed with result 'exit-code'."));
         assert!(is_systemd_noise("Started rclone-gdrive@x.service - rclone mount"));
         assert!(!is_systemd_noise("Failed to create file system: invalid_grant"));
+    }
+
+    #[test]
+    fn template_is_installed_once_and_never_overwritten() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("user");
+        assert!(install_template_in(&dir).unwrap());
+        let f = dir.join("rclone-gdrive@.service");
+        std::fs::write(&f, "# tuned by hand\n").unwrap();
+        assert!(!install_template_in(&dir).unwrap());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "# tuned by hand\n");
     }
 
     #[test]
