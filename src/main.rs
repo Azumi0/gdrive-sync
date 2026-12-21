@@ -369,7 +369,14 @@ fn main() -> Result<(), slint::PlatformError> {
                             st.set_message_text(error.into());
                             st.set_message_visible(true);
                         }
-                        Err(_) if was_cancelled => st.set_add_visible(false),
+                        Err(e) if was_cancelled => {
+                            st.set_add_visible(false);
+                            if e.contains(actions::RESTORE_FAILED) {
+                                st.set_message_title("Nie udało się przywrócić poprzedniego klucza".into());
+                                st.set_message_text(e.into());
+                                st.set_message_visible(true);
+                            }
+                        }
                         Err(e) => st.set_add_error(e.into()),
                     }
                 });

@@ -28,6 +28,7 @@ read -t 5 answer || exit 3
 case "$FAKE_MODE" in
   ok) printf 'token = {"a":1}\n' >> "$RCLONE_CONFIG" ;;
   hang) exec sleep 30 ;;
+  corrupt) printf '# \xff\n' >> "$RCLONE_CONFIG"; exit 1 ;;
   *) echo "Failed to configure token: access_denied" >&2; exit 1 ;;
 esac
 "#;
@@ -178,6 +179,11 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     let r = actions::add_account("acc", Login::Again(Some(client("id", false))), |_| {}, &cancel);
     assert_eq!(r.unwrap_err(), "anulowano");
     assert_eq!(conf::account_client(&conf::read(), "acc"), Some(client("new", true)));
+
+    // A restore that fails (here: rclone left a non-UTF-8 byte the rewrite refuses) is said in the error, which the
+    // GUI shows even after a cancel.
+    let (r, _) = run("active", "corrupt", Login::Again(Some(client("id", false))));
+    assert!(r.as_ref().is_err_and(|e| e.contains(actions::RESTORE_FAILED)), "{r:?}");
     unsafe { std::env::remove_var("FAKE_SEEN") };
 
     // A later new account never replaces the global key.

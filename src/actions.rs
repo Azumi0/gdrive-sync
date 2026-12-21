@@ -158,6 +158,9 @@ fn relogin(name: &str, on_url: impl Fn(String) + Send + 'static, cancel: &Atomic
     }
 }
 
+/// Starts the note a failed key switch adds when the old key could not be put back; the GUI shows it even after a cancel.
+pub const RESTORE_FAILED: &str = " (uwaga: nie udało się przywrócić poprzedniego klucza";
+
 /// The refresh token belongs to the OAuth client, so a new client needs a new login, and the mount a restart (it holds
 /// the old client). A failed or cancelled login leaves rclone's old token in place, so putting the old client back
 /// keeps the account working as before.
@@ -171,7 +174,7 @@ fn switch_client(
     conf::set_client(name, new)?;
     if let Err(mut e) = login::authorize(name, on_url, cancel) {
         if let Err(re) = conf::set_client(name, old) {
-            e.push_str(&format!(" (uwaga: nie udało się przywrócić poprzedniego klucza w [{name}]: {re})"));
+            e.push_str(&format!("{RESTORE_FAILED} w [{name}]: {re})"));
         }
         return Err(e);
     }
