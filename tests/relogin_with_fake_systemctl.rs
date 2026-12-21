@@ -239,6 +239,14 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     let record = settings::switch_record("acc").unwrap();
     assert_eq!(std::fs::metadata(&record).unwrap().permissions().mode() & 0o777, 0o600);
     assert!(std::fs::read_to_string(&record).unwrap().contains("client_id = id\n"));
+    // A later switch of that account goes back to the key in the record (the one its token belongs to), not to the key
+    // rclone.conf was left on. The token is still the one from before (r2, recorded with the "id" key).
+    let section = conf::new_section("acc", &client("new", true));
+    std::fs::write(&conf_file, format!("{section}token = {{\"access_token\":\"b\",\"refresh_token\":\"r2\"}}\n")).unwrap();
+    let (r, _) = run("active", "fail", Login::Again(Some(client("other", false))));
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(conf::account_client(&conf::read(), "acc"), Some(client("id", false)));
+    assert!(!record.exists());
 
     // An app killed mid-switch: the next start settles it like a cancel. Here the new key ("new") is in rclone.conf.
     let killed = |refresh: &str, pid: &str| {
@@ -265,6 +273,11 @@ fn relogin_restarts_only_a_stopped_mount_and_reports_a_running_one() {
     let (errors, calls) = killed("r1", "1");
     assert!(errors.is_empty() && calls.is_empty(), "{errors:?} {calls}");
     assert!(record.exists());
+    // ... and a switch of that account from this window is refused meanwhile, changing nothing.
+    let (r, calls) = run("active", "ok", Login::Again(Some(client("other", false))));
+    assert!(r.as_ref().is_err_and(|e| e.contains("innym oknie")), "{r:?}");
+    assert!(calls.is_empty() || !calls.contains("restart"), "{calls}");
+    assert_eq!(conf::account_client(&conf::read(), "acc"), Some(client("new", true)));
     std::fs::remove_file(&record).unwrap();
 
     // A later new account never replaces the global key.

@@ -361,7 +361,12 @@ fn main() -> Result<(), slint::PlatformError> {
                                 }
                                 .into(),
                             );
-                            st.set_message_text(error.into());
+                            let note = if was_cancelled && switches {
+                                "Logowanie nowym kluczem zakończyło się, zanim anulowanie zadziałało, więc konto zostało na nowym kluczu.\n\n"
+                            } else {
+                                ""
+                            };
+                            st.set_message_text(format!("{note}{error}").into());
                             st.set_message_visible(true);
                         }
                         Err(e) if was_cancelled => {

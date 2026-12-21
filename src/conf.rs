@@ -274,6 +274,8 @@ fn write_private_if(path: &Path, text: &str, still: impl Fn(&Path) -> bool) -> i
         };
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
+        // shortcut: a save renamed in between this check and our rename is still lost; only a lock shared with rclone
+        // (which has none) would close that window.
         if !still(&path) {
             return Ok(false);
         }

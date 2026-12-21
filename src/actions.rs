@@ -228,20 +228,26 @@ pub fn recover_switches() -> Vec<String> {
     errors
 }
 
+/// A switch record: the key to go back to, its refresh token, and whether another live process is still in that switch.
+fn parse_switch_record(text: &str) -> (conf::Client, Option<String>, bool) {
+    let get = |key: &str| text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string()));
+    let old = conf::Client { id: get("client_id").unwrap_or_default(), secret: get("client_secret").unwrap_or_default(), own: get("own").as_deref() == Some("true") };
+    // shortcut: a reused pid of a live unrelated process reads as busy until that process ends; a lock file would be exact.
+    let busy = get("pid").is_some_and(|pid| pid != std::process::id().to_string() && Path::new(&format!("/proc/{pid}")).exists());
+    (old, get("refresh_token").filter(|r| !r.is_empty()), busy)
+}
+
 fn recover_switch(name: &str, record: &Path) -> Result<(), String> {
     let text = std::fs::read_to_string(record).map_err(|e| format!("nie można odczytać {}: {e}", record.display()))?;
-    let get = |key: &str| text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string()));
-    // shortcut: a reused pid of a live unrelated process defers recovery until that process ends; a lock file would be exact.
-    if get("pid").is_some_and(|pid| pid != std::process::id().to_string() && Path::new(&format!("/proc/{pid}")).exists()) {
+    let (old, refresh, busy) = parse_switch_record(&text);
+    if busy {
         return Ok(()); // another window is still in that login
     }
     let conf_text = conf::read_checked()?;
     if conf::exists(&conf_text, name) {
-        let refresh = get("refresh_token").filter(|r| !r.is_empty());
         if landed(&conf_text, name, refresh.as_deref()) {
             systemd::restart(name)?;
         } else {
-            let old = conf::Client { id: get("client_id").unwrap_or_default(), secret: get("client_secret").unwrap_or_default(), own: get("own").as_deref() == Some("true") };
             conf::set_client(name, &old)?;
         }
     }
@@ -261,11 +267,26 @@ fn switch_client(
     on_url: impl Fn(String) + Send + 'static,
     cancel: &AtomicBool,
 ) -> Result<AddOutcome, String> {
-    let old_refresh = refresh_token(&conf::read_checked()?, name);
     // Kept until the switch is settled, so an app killed meanwhile settles it at its next start.
     let record = settings::switch_record(name).ok_or("brak zmiennej HOME: nie można ustalić położenia ustawień")?;
-    conf::write_private(&record, &switch_record_text(old, old_refresh.as_deref()))
-        .map_err(|e| format!("nie można zapisać {}: {e}", record.display()))?;
+    let (old, old_refresh) = match std::fs::read_to_string(&record) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let old_refresh = refresh_token(&conf::read_checked()?, name);
+            conf::write_private(&record, &switch_record_text(old, old_refresh.as_deref()))
+                .map_err(|e| format!("nie można zapisać {}: {e}", record.display()))?;
+            (old.clone(), old_refresh)
+        }
+        Err(e) => return Err(format!("nie można odczytać {}: {e}", record.display())),
+        Ok(text) => {
+            // Left by a switch whose restore failed: its key is the one the token belongs to, so it stays the way back.
+            let (kept, refresh, busy) = parse_switch_record(&text);
+            if busy {
+                return Err(format!("Klucz konta {name} jest właśnie zmieniany w innym oknie aplikacji."));
+            }
+            (kept, refresh)
+        }
+    };
+    let old = &old;
     let settled = || {
         let _ = std::fs::remove_file(&record);
     };
@@ -283,8 +304,11 @@ fn switch_client(
             return Err(e);
         }
     }
+    // Removed only after the restart ran (its failure is shown): until then the old mount, which holds the old client, is
+    // still up, so an app killed before it leaves the record for the next start to restart the mount.
+    let restarted = systemd::restart(name);
     settled();
-    match systemd::restart(name) {
+    match restarted {
         Ok(()) => Ok(AddOutcome::Ready),
         Err(error) => Ok(AddOutcome::ServiceError { created: false, error }),
     }
